@@ -1,0 +1,256 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isStringList(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is string);
+    }
+
+    function isValidProfile(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.dailyRiskLimitPct is number && data.dailyRiskLimitPct >= 0.1 && data.dailyRiskLimitPct <= 100 &&
+             data.maxConsecutiveLosses is int && data.maxConsecutiveLosses >= 1 && data.maxConsecutiveLosses <= 50 &&
+             data.cooldownMinutes is int && data.cooldownMinutes >= 0 && data.cooldownMinutes <= 1440 &&
+             data.sessionLimitTrades is int && data.sessionLimitTrades >= 1 && data.sessionLimitTrades <= 500 &&
+             data.voiceLanguage in ['en-US', 'hi-IN', 'gu-IN'] &&
+             data.voiceAlertsEnabled is bool &&
+             data.voiceGender in ['AUTO', 'FEMALE', 'MALE'] &&
+             data.alertVolume is number && data.alertVolume >= 0 && data.alertVolume <= 1 &&
+             data.selectedPlatform is string && data.selectedPlatform.size() >= 1 && data.selectedPlatform.size() <= 60 &&
+             data.selectedTimeframeSeconds is int && data.selectedTimeframeSeconds >= 5 && data.selectedTimeframeSeconds <= 3600 &&
+             (!('activeStrategyId' in data) || data.activeStrategyId == null || (data.activeStrategyId is string && data.activeStrategyId.size() <= 128));
+    }
+
+    function isValidStrategy(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.description is string && data.description.size() <= 400 &&
+             data.category in ['TREND', 'REVERSAL', 'BREAKOUT', 'CONFLUENCE', 'CUSTOM', 'VOICE'] &&
+             isStringList(data.indicators, 10) &&
+             isStringList(data.callConditions, 12) &&
+             isStringList(data.putConditions, 12) &&
+             isStringList(data.confirmationRules, 10) &&
+             isStringList(data.invalidConditions, 10) &&
+             data.timeframeSeconds is int && data.timeframeSeconds >= 5 && data.timeframeSeconds <= 3600 &&
+             data.expirySeconds is int && data.expirySeconds >= 5 && data.expirySeconds <= 7200 &&
+             data.entryTimingLabel is string && data.entryTimingLabel.size() >= 1 && data.entryTimingLabel.size() <= 80 &&
+             data.entryWindowSecondsBeforeClose is int && data.entryWindowSecondsBeforeClose >= 0 && data.entryWindowSecondsBeforeClose <= 300 &&
+             data.riskFilter is string && data.riskFilter.size() <= 160 &&
+             data.enabled is bool &&
+             data.builtIn is bool &&
+             data.totalBacktestTrades is int && data.totalBacktestTrades >= 0 && data.totalBacktestTrades <= 1000000 &&
+             data.backtestWinRate is number && data.backtestWinRate >= 0 && data.backtestWinRate <= 100;
+    }
+
+    function isValidSignal(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 60 &&
+             data.asset is string && data.asset.size() >= 1 && data.asset.size() <= 30 &&
+             data.marketType in ['REGULAR', 'OTC', 'UNKNOWN'] &&
+             data.timeframeSeconds is int && data.timeframeSeconds >= 5 && data.timeframeSeconds <= 3600 &&
+             data.expirySeconds is int && data.expirySeconds >= 5 && data.expirySeconds <= 7200 &&
+             data.direction in ['CALL', 'PUT', 'WAIT'] &&
+             data.strategyId is string && data.strategyId.size() <= 128 &&
+             data.strategyName is string && data.strategyName.size() >= 1 && data.strategyName.size() <= 80 &&
+             data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+             data.confidenceSource is string && data.confidenceSource.size() >= 1 && data.confidenceSource.size() <= 120 &&
+             data.entryWindowLabel is string && data.entryWindowLabel.size() >= 1 && data.entryWindowLabel.size() <= 80 &&
+             isStringList(data.reasons, 10) &&
+             data.candlePattern is string && data.candlePattern.size() <= 80 &&
+             data.status in ['PENDING', 'ACTIVE', 'EXPIRED', 'WON', 'LOST', 'SKIPPED'] &&
+             data.dataSourceType in ['AI_SCREEN_VISION', 'TECHNICAL_ANALYSIS', 'PAPER_SIMULATION', 'USER_INPUT'] &&
+             data.notes is string && data.notes.size() <= 500;
+    }
+
+    function isValidJournalEntry(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.asset is string && data.asset.size() >= 1 && data.asset.size() <= 30 &&
+             data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 60 &&
+             data.direction in ['CALL', 'PUT', 'WAIT'] &&
+             data.outcome in ['WIN', 'LOSS', 'BREAKEVEN', 'SKIPPED', 'OPEN'] &&
+             data.strategyName is string && data.strategyName.size() >= 1 && data.strategyName.size() <= 80 &&
+             data.timeframeSeconds is int && data.timeframeSeconds >= 5 && data.timeframeSeconds <= 3600 &&
+             data.stakeRiskPct is number && data.stakeRiskPct >= 0 && data.stakeRiskPct <= 100 &&
+             data.pnlAmount is number && data.pnlAmount >= -1000000 && data.pnlAmount <= 1000000 &&
+             data.emotion in ['DISCIPLINED', 'CALM', 'FOMO', 'REVENGE', 'HESITANT', 'CONFIDENT'] &&
+             data.notes is string && data.notes.size() <= 1000;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'dailyRiskLimitPct', 'maxConsecutiveLosses',
+                         'cooldownMinutes', 'sessionLimitTrades', 'voiceLanguage', 'voiceAlertsEnabled',
+                         'voiceGender', 'alertVolume', 'selectedPlatform', 'selectedTimeframeSeconds',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'dailyRiskLimitPct', 'maxConsecutiveLosses',
+                         'cooldownMinutes', 'sessionLimitTrades', 'voiceLanguage', 'voiceAlertsEnabled',
+                         'voiceGender', 'alertVolume', 'selectedPlatform', 'selectedTimeframeSeconds',
+                         'activeStrategyId', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'dailyRiskLimitPct', 'maxConsecutiveLosses',
+                         'cooldownMinutes', 'sessionLimitTrades', 'voiceLanguage', 'voiceAlertsEnabled',
+                         'voiceGender', 'alertVolume', 'selectedPlatform', 'selectedTimeframeSeconds',
+                         'activeStrategyId', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /strategies/{strategyId} {
+        allow get: if isOwner(userId) && isValidId(strategyId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(strategyId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'userId', 'name', 'description', 'category', 'indicators',
+                           'callConditions', 'putConditions', 'confirmationRules', 'invalidConditions',
+                           'timeframeSeconds', 'expirySeconds', 'entryTimingLabel',
+                           'entryWindowSecondsBeforeClose', 'riskFilter', 'enabled', 'builtIn',
+                           'totalBacktestTrades', 'backtestWinRate', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'name', 'description', 'category', 'indicators',
+                           'callConditions', 'putConditions', 'confirmationRules', 'invalidConditions',
+                           'timeframeSeconds', 'expirySeconds', 'entryTimingLabel',
+                           'entryWindowSecondsBeforeClose', 'riskFilter', 'enabled', 'builtIn',
+                           'totalBacktestTrades', 'backtestWinRate', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidStrategy(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(strategyId) &&
+                         isValidStrategy(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'name', 'description', 'category', 'indicators',
+                           'callConditions', 'putConditions', 'confirmationRules', 'invalidConditions',
+                           'timeframeSeconds', 'expirySeconds', 'entryTimingLabel',
+                           'entryWindowSecondsBeforeClose', 'riskFilter', 'enabled',
+                           'totalBacktestTrades', 'backtestWinRate', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(strategyId);
+      }
+
+      match /signals/{signalId} {
+        allow get: if isOwner(userId) && isValidId(signalId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(signalId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'userId', 'platform', 'asset', 'marketType', 'timeframeSeconds',
+                           'expirySeconds', 'direction', 'strategyId', 'strategyName',
+                           'confidenceScore', 'confidenceSource', 'entryWindowLabel', 'reasons',
+                           'candlePattern', 'status', 'dataSourceType', 'notes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'platform', 'asset', 'marketType', 'timeframeSeconds',
+                           'expirySeconds', 'direction', 'strategyId', 'strategyName',
+                           'confidenceScore', 'confidenceSource', 'entryWindowLabel', 'reasons',
+                           'candlePattern', 'status', 'dataSourceType', 'notes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidSignal(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(signalId) &&
+                         isValidSignal(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         !(existing().status in ['WON', 'LOST']) &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(signalId);
+      }
+
+      match /journal/{entryId} {
+        allow get: if isOwner(userId) && isValidId(entryId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(entryId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'userId', 'asset', 'platform', 'direction', 'outcome',
+                           'strategyName', 'timeframeSeconds', 'stakeRiskPct',
+                           'pnlAmount', 'emotion', 'notes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'asset', 'platform', 'direction', 'outcome',
+                           'strategyName', 'timeframeSeconds', 'stakeRiskPct',
+                           'pnlAmount', 'emotion', 'notes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidJournalEntry(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(entryId) &&
+                         isValidJournalEntry(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'asset', 'platform', 'direction', 'outcome',
+                           'strategyName', 'timeframeSeconds', 'stakeRiskPct',
+                           'pnlAmount', 'emotion', 'notes', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(entryId);
+      }
+    }
+  }
+}

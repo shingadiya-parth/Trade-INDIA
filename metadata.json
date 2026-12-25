@@ -1,0 +1,6 @@
+{
+  "name": "Trade Intelligence AI",
+  "description": "Universal AI binary trading chart scanner, candlestick pattern recognition, custom strategy builder, and signal terminal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

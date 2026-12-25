@@ -1,0 +1,121 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Trader profile, risk management parameters, and scanner/voice preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID owning this profile." },
+        "displayName": { "type": "string", "description": "Trader display name." },
+        "dailyRiskLimitPct": { "type": "number", "description": "Daily maximum risk percentage." },
+        "maxConsecutiveLosses": { "type": "integer", "description": "Maximum consecutive losses before cooldown." },
+        "cooldownMinutes": { "type": "integer", "description": "Cooldown minutes after consecutive losses." },
+        "sessionLimitTrades": { "type": "integer", "description": "Maximum trades allowed per session." },
+        "voiceLanguage": { "type": "string", "enum": ["en-US", "hi-IN", "gu-IN"], "description": "Voice alert and command language." },
+        "voiceAlertsEnabled": { "type": "boolean", "description": "Whether TTS voice alerts are enabled." },
+        "voiceGender": { "type": "string", "enum": ["AUTO", "FEMALE", "MALE"], "description": "Preferred TTS voice gender." },
+        "alertVolume": { "type": "number", "description": "Alert volume from 0.0 to 1.0." },
+        "selectedPlatform": { "type": "string", "description": "Currently selected or detected trading platform." },
+        "selectedTimeframeSeconds": { "type": "integer", "description": "Default candle interval in seconds." },
+        "activeStrategyId": { "type": "string", "description": "ID of currently active strategy." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of creation via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last update via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "dailyRiskLimitPct", "maxConsecutiveLosses", "cooldownMinutes", "sessionLimitTrades", "voiceLanguage", "voiceAlertsEnabled", "voiceGender", "alertVolume", "selectedPlatform", "selectedTimeframeSeconds", "createdAt", "updatedAt"]
+    },
+    "TradingStrategy": {
+      "title": "TradingStrategy",
+      "description": "Technical analysis strategy with configurable entry conditions, confirmations, expiry, and risk filters.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string", "enum": ["TREND", "REVERSAL", "BREAKOUT", "CONFLUENCE", "CUSTOM", "VOICE"] },
+        "indicators": { "type": "string", "description": "Bounded array of indicator names (max 10)." },
+        "callConditions": { "type": "string", "description": "Bounded array of CALL rule clauses (max 12)." },
+        "putConditions": { "type": "string", "description": "Bounded array of PUT rule clauses (max 12)." },
+        "confirmationRules": { "type": "string", "description": "Bounded array of confirmation checks (max 10)." },
+        "invalidConditions": { "type": "string", "description": "Bounded array of invalidation filters (max 10)." },
+        "timeframeSeconds": { "type": "integer" },
+        "expirySeconds": { "type": "integer" },
+        "entryTimingLabel": { "type": "string" },
+        "entryWindowSecondsBeforeClose": { "type": "integer" },
+        "riskFilter": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "builtIn": { "type": "boolean" },
+        "totalBacktestTrades": { "type": "integer" },
+        "backtestWinRate": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "description", "category", "indicators", "callConditions", "putConditions", "confirmationRules", "invalidConditions", "timeframeSeconds", "expirySeconds", "entryTimingLabel", "entryWindowSecondsBeforeClose", "riskFilter", "enabled", "builtIn", "totalBacktestTrades", "backtestWinRate", "createdAt", "updatedAt"]
+    },
+    "SignalRecord": {
+      "title": "SignalRecord",
+      "description": "Generated CALL/PUT/WAIT trading signal with reasons, confidence provenance, and verified outcome.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "platform": { "type": "string" },
+        "asset": { "type": "string" },
+        "marketType": { "type": "string", "enum": ["REGULAR", "OTC", "UNKNOWN"] },
+        "timeframeSeconds": { "type": "integer" },
+        "expirySeconds": { "type": "integer" },
+        "direction": { "type": "string", "enum": ["CALL", "PUT", "WAIT"] },
+        "strategyId": { "type": "string" },
+        "strategyName": { "type": "string" },
+        "confidenceScore": { "type": "number" },
+        "confidenceSource": { "type": "string" },
+        "entryWindowLabel": { "type": "string" },
+        "reasons": { "type": "string", "description": "Bounded array of technical reasons (max 10)." },
+        "candlePattern": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "ACTIVE", "EXPIRED", "WON", "LOST", "SKIPPED"] },
+        "dataSourceType": { "type": "string", "enum": ["AI_SCREEN_VISION", "TECHNICAL_ANALYSIS", "PAPER_SIMULATION", "USER_INPUT"] },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "platform", "asset", "marketType", "timeframeSeconds", "expirySeconds", "direction", "strategyId", "strategyName", "confidenceScore", "confidenceSource", "entryWindowLabel", "reasons", "candlePattern", "status", "dataSourceType", "notes", "createdAt", "updatedAt"]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Trader execution journal entry for discipline tracking and outcome review.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "asset": { "type": "string" },
+        "platform": { "type": "string" },
+        "direction": { "type": "string", "enum": ["CALL", "PUT", "WAIT"] },
+        "outcome": { "type": "string", "enum": ["WIN", "LOSS", "BREAKEVEN", "SKIPPED", "OPEN"] },
+        "strategyName": { "type": "string" },
+        "timeframeSeconds": { "type": "integer" },
+        "stakeRiskPct": { "type": "number" },
+        "pnlAmount": { "type": "number" },
+        "emotion": { "type": "string", "enum": ["DISCIPLINED", "CALM", "FOMO", "REVENGE", "HESITANT", "CONFIDENT"] },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "asset", "platform", "direction", "outcome", "strategyName", "timeframeSeconds", "stakeRiskPct", "pnlAmount", "emotion", "notes", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile, risk controls, and terminal preferences."
+    },
+    "/users/{userId}/strategies/{strategyId}": {
+      "schema": { "$ref": "#/entities/TradingStrategy" },
+      "description": "User-saved and custom AI/manual trading strategies."
+    },
+    "/users/{userId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/SignalRecord" },
+      "description": "Generated signals and verified user-logged outcomes."
+    },
+    "/users/{userId}/journal/{entryId}": {
+      "schema": { "$ref": "#/entities/JournalEntry" },
+      "description": "User trade journal entries."
+    }
+  }
+}

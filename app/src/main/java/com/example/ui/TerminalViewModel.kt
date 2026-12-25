@@ -1,0 +1,661 @@
+package com.example.ui
+
+import android.graphics.Bitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.core.userFriendlyFirestoreMessage
+import com.example.data.AiChartVisionResult
+import com.example.data.BacktestResult
+import com.example.data.BuiltInStrategies
+import com.example.data.CandleBar
+import com.example.data.CaptureStatus
+import com.example.data.CapturedSignalMini
+import com.example.data.ChartRegionRect
+import com.example.data.DataSourceType
+import com.example.data.FirestoreRepository
+import com.example.data.IndicatorSnapshot
+import com.example.data.JournalEntry
+import com.example.data.MarketType
+import com.example.data.PreferencesRepository
+import com.example.data.ScannerRuntimeSnapshot
+import com.example.data.SignalDirection
+import com.example.data.SignalRecord
+import com.example.data.SignalStatus
+import com.example.data.StrategyCategory
+import com.example.data.TradingStrategy
+import com.example.data.UiState
+import com.example.data.UserProfile
+import com.example.data.VoiceGender
+import com.example.data.VoiceLanguage
+import com.example.data.VoiceStrategyDraft
+import com.example.data.formatTimeframe
+import com.example.engine.GeminiAiRepository
+import com.example.engine.TechnicalAnalysisEngine
+import com.example.scanner.ScannerCommand
+import com.example.scanner.ScannerStateBus
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+class TerminalViewModel(
+    private val userId: String,
+    private val displayName: String,
+    private val firestoreRepo: FirestoreRepository,
+    private val prefsRepo: PreferencesRepository,
+    private val aiRepo: GeminiAiRepository = GeminiAiRepository(),
+) : ViewModel() {
+
+    private val _toastMessage = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val toastMessage: SharedFlow<String> = _toastMessage.asSharedFlow()
+
+    val scannerSnapshot: StateFlow<ScannerRuntimeSnapshot> = ScannerStateBus.snapshot
+    val latestCapturedFrame: StateFlow<Bitmap?> = ScannerStateBus.latestFrame
+
+    val chartRegion: StateFlow<ChartRegionRect> = prefsRepo.chartRegion
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChartRegionRect())
+
+    val batterySaverScan: StateFlow<Boolean> = prefsRepo.batterySaverScan
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    val scanIntervalMs: StateFlow<Int> = prefsRepo.scanIntervalMs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 2000)
+
+    val localOnlyPrivacy: StateFlow<Boolean> = prefsRepo.localOnlyPrivacy
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    val profileState: StateFlow<UiState<UserProfile>> = firestoreRepo.observeProfile(userId)
+        .map<UserProfile?, UiState<UserProfile>> { profile ->
+            UiState.Success(profile ?: UserProfile(userId = userId, displayName = displayName))
+        }
+        .catch { error ->
+            val fsError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (fsError == null && error is CancellationException) throw error
+            emit(UiState.Error(userFriendlyFirestoreMessage(error, "Unable to load profile.")))
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState.Loading)
+
+    private val cloudStrategiesFlow = firestoreRepo.observeStrategies(userId)
+        .map<List<TradingStrategy>, List<TradingStrategy>> { it }
+        .catch { error ->
+            val fsError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (fsError == null && error is CancellationException) throw error
+            emit(emptyList())
+        }
+
+    val strategiesState: StateFlow<List<TradingStrategy>> = cloudStrategiesFlow
+        .map { cloud ->
+            val defaults = BuiltInStrategies.defaults(userId)
+            val byId = LinkedHashMap<String, TradingStrategy>()
+            defaults.forEach { byId[it.id] = it }
+            cloud.forEach { byId[it.id] = it }
+            byId.values.toList()
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BuiltInStrategies.defaults(userId))
+
+    val signalsState: StateFlow<UiState<List<SignalRecord>>> = firestoreRepo.observeSignals(userId)
+        .map<List<SignalRecord>, UiState<List<SignalRecord>>> { UiState.Success(it) }
+        .catch { error ->
+            val fsError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (fsError == null && error is CancellationException) throw error
+            emit(UiState.Error(userFriendlyFirestoreMessage(error, "Unable to load signal history.")))
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState.Loading)
+
+    val journalState: StateFlow<UiState<List<JournalEntry>>> = firestoreRepo.observeJournal(userId)
+        .map<List<JournalEntry>, UiState<List<JournalEntry>>> { UiState.Success(it) }
+        .catch { error ->
+            val fsError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (fsError == null && error is CancellationException) throw error
+            emit(UiState.Error(userFriendlyFirestoreMessage(error, "Unable to load trading journal.")))
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState.Loading)
+
+    // Active market workspace state
+    private val _selectedPlatform = MutableStateFlow("Pocket Option")
+    val selectedPlatform: StateFlow<String> = _selectedPlatform.asStateFlow()
+
+    private val _selectedAsset = MutableStateFlow("EUR/USD")
+    val selectedAsset: StateFlow<String> = _selectedAsset.asStateFlow()
+
+    private val _selectedMarketType = MutableStateFlow(MarketType.REGULAR)
+    val selectedMarketType: StateFlow<MarketType> = _selectedMarketType.asStateFlow()
+
+    private val _selectedTimeframeSeconds = MutableStateFlow(60)
+    val selectedTimeframeSeconds: StateFlow<Int> = _selectedTimeframeSeconds.asStateFlow()
+
+    private val _activeStrategyId = MutableStateFlow("ema_9_21")
+    val activeStrategyId: StateFlow<String> = _activeStrategyId.asStateFlow()
+
+    private val _candles = MutableStateFlow(TechnicalAnalysisEngine.generateSampleSeries("EUR/USD", 60))
+    val candles: StateFlow<List<CandleBar>> = _candles.asStateFlow()
+
+    private val _indicators = MutableStateFlow(TechnicalAnalysisEngine.analyze(_candles.value))
+    val indicators: StateFlow<IndicatorSnapshot> = _indicators.asStateFlow()
+
+    private val _currentSignal = MutableStateFlow(
+        TechnicalAnalysisEngine.evaluateStrategy(
+            _candles.value,
+            BuiltInStrategies.defaults(userId).first(),
+            "Pocket Option",
+            "EUR/USD",
+            MarketType.REGULAR,
+        )
+    )
+    val currentSignal: StateFlow<SignalRecord> = _currentSignal.asStateFlow()
+
+    private val _candleRemainingSeconds = MutableStateFlow(60)
+    val candleRemainingSeconds: StateFlow<Int> = _candleRemainingSeconds.asStateFlow()
+
+    // AI Vision, Voice Strategy & Explanation states
+    private val _visionState = MutableStateFlow<UiState<AiChartVisionResult>>(UiState.Idle)
+    val visionState: StateFlow<UiState<AiChartVisionResult>> = _visionState.asStateFlow()
+
+    private val _selectedChartBitmap = MutableStateFlow<Bitmap?>(null)
+    val selectedChartBitmap: StateFlow<Bitmap?> = _selectedChartBitmap.asStateFlow()
+
+    private val _voiceDraftState = MutableStateFlow<UiState<VoiceStrategyDraft>>(UiState.Idle)
+    val voiceDraftState: StateFlow<UiState<VoiceStrategyDraft>> = _voiceDraftState.asStateFlow()
+
+    private val _explainState = MutableStateFlow<UiState<String>>(UiState.Idle)
+    val explainState: StateFlow<UiState<String>> = _explainState.asStateFlow()
+
+    private val _backtestResult = MutableStateFlow<Pair<String, BacktestResult>?>(null)
+    val backtestResult: StateFlow<Pair<String, BacktestResult>?> = _backtestResult.asStateFlow()
+
+    val activeStrategy: StateFlow<TradingStrategy> = combine(strategiesState, activeStrategyId) { list, id ->
+        list.firstOrNull { it.id == id } ?: list.first()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BuiltInStrategies.defaults(userId).first())
+
+    private var profileSeeded = false
+    private var lastAutoAiScanMs = 0L
+    private var aiScanInFlight = false
+    private var lastAutoSavedKey = ""
+    private var lastAutoSavedAtMs = 0L
+
+    init {
+        viewModelScope.launch {
+            firestoreRepo.ensureProfile(displayName)
+                .onSuccess { profileSeeded = true }
+                .onFailure { _toastMessage.tryEmit("Profile sync pending: ${it.localizedMessage ?: "offline"}") }
+        }
+
+        // Seed past captured count / recent mini-signals into floating popup from Firestore
+        viewModelScope.launch {
+            signalsState.collect { st ->
+                if (st is UiState.Success && st.data.isNotEmpty() && ScannerStateBus.snapshot.value.recentSignals.isEmpty()) {
+                    val minis = st.data.take(5).map { sig ->
+                        CapturedSignalMini(
+                            asset = sig.asset,
+                            direction = sig.directionEnum(),
+                            timeframeLabel = formatTimeframe(sig.timeframeSeconds),
+                            timeLabel = sig.createdAt?.toDate()?.let { ScannerStateBus.formatClock(it.time) } ?: "--:--:--",
+                            platform = sig.platform,
+                        )
+                    }
+                    val totalCaptured = st.data.count {
+                        it.directionEnum() == SignalDirection.CALL || it.directionEnum() == SignalDirection.PUT
+                    }
+                    ScannerStateBus.seedRecentSignals(minis, totalCaptured)
+                }
+            }
+        }
+
+        // Synchronized UTC-aligned candle countdown + exact stop/expiry clocks
+        viewModelScope.launch {
+            while (true) {
+                val tf = _selectedTimeframeSeconds.value.coerceAtLeast(5)
+                val exp = activeStrategy.value.expirySeconds.coerceAtLeast(tf)
+                val nowMs = System.currentTimeMillis()
+                val nowSec = nowMs / 1000L
+                val remaining = (tf - (nowSec % tf)).toInt().coerceIn(1, tf)
+                val candleCloseMs = nowMs + remaining * 1000L
+                val expiryMs = candleCloseMs + exp * 1000L
+                _candleRemainingSeconds.value = remaining
+                ScannerStateBus.updateMarketState(
+                    platform = _selectedPlatform.value,
+                    asset = _selectedAsset.value,
+                    marketType = _selectedMarketType.value,
+                    timeframeSeconds = tf,
+                    expirySeconds = exp,
+                    signal = _currentSignal.value.directionEnum(),
+                    confidenceScore = _currentSignal.value.confidenceScore,
+                    countdownSeconds = remaining,
+                    candleCloseTimeLabel = ScannerStateBus.formatClock(candleCloseMs),
+                    candleExpiryTimeLabel = ScannerStateBus.formatClock(expiryMs),
+                )
+                delay(1000L)
+            }
+        }
+
+        // Automatically run Gemini AI chart vision when live MediaProjection frames arrive (throttled)
+        viewModelScope.launch {
+            ScannerStateBus.latestFrame.collect { frame ->
+                if (frame == null) return@collect
+                val status = ScannerStateBus.snapshot.value.captureStatus
+                if (status == CaptureStatus.PAUSED || status == CaptureStatus.IDLE) return@collect
+                val now = System.currentTimeMillis()
+                val minGap = scanIntervalMs.value.coerceAtLeast(6000).toLong()
+                if (!aiScanInFlight && (now - lastAutoAiScanMs >= minGap)) {
+                    lastAutoAiScanMs = now
+                    analyzeChartBitmap(frame)
+                }
+            }
+        }
+
+        // Listen to commands emitted from FloatingScannerService
+        viewModelScope.launch {
+            ScannerStateBus.commands.collect { cmd ->
+                when (cmd) {
+                    ScannerCommand.ScanNowRequested -> {
+                        val latest = ScannerStateBus.latestFrame.value
+                        if (latest != null && !aiScanInFlight) {
+                            lastAutoAiScanMs = System.currentTimeMillis()
+                            analyzeChartBitmap(latest)
+                        } else {
+                            refreshAnalysis()
+                        }
+                    }
+                    ScannerCommand.StopRequested -> ScannerStateBus.updateStatus(CaptureStatus.IDLE)
+                    ScannerCommand.PauseRequested -> ScannerStateBus.updateStatus(CaptureStatus.PAUSED)
+                    ScannerCommand.ResumeRequested -> ScannerStateBus.updateStatus(CaptureStatus.CAPTURING)
+                    else -> {}
+                }
+            }
+        }
+    }
+
+    fun selectPlatform(platform: String) {
+        _selectedPlatform.value = platform
+        refreshAnalysis()
+        viewModelScope.launch {
+            if (profileSeeded) {
+                firestoreRepo.updateProfileFields(mapOf("selectedPlatform" to platform))
+            }
+        }
+    }
+
+    fun selectAsset(asset: String, marketType: MarketType = _selectedMarketType.value) {
+        _selectedAsset.value = asset
+        _selectedMarketType.value = marketType
+        reloadSeries()
+    }
+
+    fun selectMarketType(marketType: MarketType) {
+        _selectedMarketType.value = marketType
+        refreshAnalysis()
+    }
+
+    fun selectTimeframe(seconds: Int) {
+        _selectedTimeframeSeconds.value = seconds.coerceIn(5, 3600)
+        reloadSeries()
+        viewModelScope.launch {
+            if (profileSeeded) {
+                firestoreRepo.updateProfileFields(mapOf("selectedTimeframeSeconds" to seconds))
+            }
+        }
+    }
+
+    fun selectStrategy(strategyId: String) {
+        _activeStrategyId.value = strategyId
+        refreshAnalysis()
+        viewModelScope.launch {
+            if (profileSeeded) {
+                firestoreRepo.updateProfileFields(mapOf("activeStrategyId" to strategyId))
+            }
+        }
+        _toastMessage.tryEmit("Active strategy updated.")
+    }
+
+    private fun reloadSeries() {
+        val series = TechnicalAnalysisEngine.generateSampleSeries(_selectedAsset.value, _selectedTimeframeSeconds.value)
+        _candles.value = series
+        _indicators.value = TechnicalAnalysisEngine.analyze(series)
+        refreshAnalysis()
+    }
+
+    fun refreshAnalysis() {
+        val strat = activeStrategy.value.copy(timeframeSeconds = _selectedTimeframeSeconds.value)
+        val snap = TechnicalAnalysisEngine.analyze(_candles.value)
+        _indicators.value = snap
+        _currentSignal.value = TechnicalAnalysisEngine.evaluateStrategy(
+            candles = _candles.value,
+            strategy = strat,
+            platform = _selectedPlatform.value,
+            asset = _selectedAsset.value,
+            marketType = _selectedMarketType.value,
+        )
+    }
+
+    fun analyzeChartBitmap(bitmap: Bitmap) {
+        if (aiScanInFlight) return
+        aiScanInFlight = true
+        _selectedChartBitmap.value = bitmap
+        _visionState.value = UiState.Loading
+        ScannerStateBus.updateStatus(CaptureStatus.ANALYZING, "Reading chart...")
+        viewModelScope.launch {
+            try {
+                val result = aiRepo.analyzeChartImage(
+                    bitmap = bitmap,
+                    platformHint = _selectedPlatform.value,
+                    assetHint = _selectedAsset.value,
+                    timeframeSeconds = _selectedTimeframeSeconds.value,
+                    activeStrategyName = activeStrategy.value.name,
+                )
+                ScannerStateBus.finishAnalysis()
+                result.onSuccess { vision ->
+                    _visionState.value = UiState.Success(vision)
+                    val detectedPlatform = if (vision.detectedPlatform.isNotBlank() && !vision.detectedPlatform.equals("Unknown", true)) {
+                        vision.detectedPlatform
+                    } else _selectedPlatform.value
+                    val detectedAsset = if (vision.assetPair.isNotBlank() && !vision.assetPair.equals("Unknown", true)) {
+                        vision.assetPair
+                    } else _selectedAsset.value
+                    val detectedTf = if (vision.timeframeSeconds in listOf(5, 15, 30, 60, 300, 900, 1800, 3600)) {
+                        vision.timeframeSeconds
+                    } else _selectedTimeframeSeconds.value
+                    val detectedMarket = when (vision.marketType.uppercase()) {
+                        "OTC" -> MarketType.OTC
+                        "REGULAR" -> MarketType.REGULAR
+                        else -> _selectedMarketType.value
+                    }
+
+                    _selectedPlatform.value = detectedPlatform
+                    _selectedAsset.value = detectedAsset
+                    _selectedMarketType.value = detectedMarket
+                    _selectedTimeframeSeconds.value = detectedTf
+
+                    val nowMs = System.currentTimeMillis()
+                    val remaining = if (vision.candleRemainingSeconds in 1..detectedTf) {
+                        vision.candleRemainingSeconds
+                    } else {
+                        (detectedTf - ((nowMs / 1000L) % detectedTf)).toInt().coerceIn(1, detectedTf)
+                    }
+                    val closeMs = nowMs + remaining * 1000L
+                    val expiryMs = closeMs + activeStrategy.value.expirySeconds * 1000L
+                    val closeLabel = ScannerStateBus.formatClock(closeMs)
+                    val expiryLabel = if (vision.expiryVisibleLabel.contains(":")) vision.expiryVisibleLabel else ScannerStateBus.formatClock(expiryMs)
+
+                    val signalRecord = SignalRecord(
+                        userId = userId,
+                        platform = detectedPlatform,
+                        asset = detectedAsset,
+                        marketType = detectedMarket.name,
+                        timeframeSeconds = detectedTf,
+                        expirySeconds = activeStrategy.value.expirySeconds,
+                        direction = vision.suggestedDirection.name,
+                        strategyId = activeStrategy.value.id,
+                        strategyName = "${activeStrategy.value.name} (AI)",
+                        confidenceScore = 0.0,
+                        confidenceSource = vision.confidenceNote.take(120),
+                        entryWindowLabel = "Stop $closeLabel",
+                        reasons = vision.reasons.take(6),
+                        candlePattern = vision.detectedPatterns.firstOrNull() ?: "Visual",
+                        status = if (vision.suggestedDirection == SignalDirection.WAIT) SignalStatus.SKIPPED.name else SignalStatus.ACTIVE.name,
+                        dataSourceType = DataSourceType.AI_SCREEN_VISION.name,
+                        notes = "Auto-read ${ScannerStateBus.formatClock(nowMs)}",
+                    )
+                    _currentSignal.value = signalRecord
+                    ScannerStateBus.recordVisionResult(
+                        platform = detectedPlatform,
+                        platformConfidence = vision.platformConfidence,
+                        asset = detectedAsset,
+                        marketType = detectedMarket,
+                        timeframeSeconds = detectedTf,
+                        signal = vision.suggestedDirection,
+                        closeTimeLabel = closeLabel,
+                        expiryTimeLabel = expiryLabel,
+                        note = "AI Read OK",
+                    )
+                    // Persist captured CALL/PUT signals automatically once per candle window (no spam duplicates)
+                    if (vision.suggestedDirection == SignalDirection.CALL || vision.suggestedDirection == SignalDirection.PUT) {
+                        val saveKey = "${detectedAsset}|${vision.suggestedDirection.name}|${detectedTf}"
+                        val dedupeWindowMs = (detectedTf.coerceAtLeast(30) * 1000L)
+                        if (saveKey != lastAutoSavedKey || (nowMs - lastAutoSavedAtMs) >= dedupeWindowMs) {
+                            lastAutoSavedKey = saveKey
+                            lastAutoSavedAtMs = nowMs
+                            firestoreRepo.recordSignal(signalRecord)
+                        }
+                    }
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "AI read failed"
+                    _visionState.value = UiState.Error(msg)
+                    ScannerStateBus.recordScanError(msg)
+                }
+            } finally {
+                aiScanInFlight = false
+            }
+        }
+    }
+
+    fun explainCurrentSignal() {
+        _explainState.value = UiState.Loading
+        viewModelScope.launch {
+            try {
+                aiRepo.explainSignalStream(_currentSignal.value, _indicators.value)
+                    .collect { partial ->
+                        _explainState.value = UiState.Success(partial)
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _explainState.value = UiState.Error(e.localizedMessage ?: "Unable to generate AI explanation.")
+            }
+        }
+    }
+
+    fun parseVoiceStrategy(spokenText: String, language: VoiceLanguage) {
+        if (spokenText.isBlank()) {
+            _toastMessage.tryEmit("Please speak or enter your strategy rules first.")
+            return
+        }
+        _voiceDraftState.value = UiState.Loading
+        viewModelScope.launch {
+            val result = aiRepo.parseVoiceStrategy(spokenText, language.label)
+            result.onSuccess { draft ->
+                _voiceDraftState.value = UiState.Success(draft)
+            }.onFailure { err ->
+                _voiceDraftState.value = UiState.Error(err.localizedMessage ?: "Failed to interpret strategy.")
+            }
+        }
+    }
+
+    fun clearVoiceDraft() {
+        _voiceDraftState.value = UiState.Idle
+    }
+
+    fun saveStrategy(strategy: TradingStrategy, activateAfterSave: Boolean = false) {
+        viewModelScope.launch {
+            firestoreRepo.saveStrategy(strategy.copy(userId = userId))
+                .onSuccess { id ->
+                    if (activateAfterSave) {
+                        _activeStrategyId.value = id
+                    }
+                    _toastMessage.tryEmit("Strategy '${strategy.name}' saved.")
+                }
+                .onFailure { err ->
+                    _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Failed to save strategy."))
+                }
+        }
+    }
+
+    fun saveVoiceDraft(draft: VoiceStrategyDraft) {
+        val strat = TradingStrategy(
+            userId = userId,
+            name = draft.name,
+            description = draft.description,
+            category = StrategyCategory.VOICE.name,
+            indicators = draft.indicators,
+            callConditions = draft.callConditions,
+            putConditions = draft.putConditions,
+            confirmationRules = draft.confirmationRules,
+            invalidConditions = draft.invalidConditions,
+            timeframeSeconds = draft.timeframeSeconds,
+            expirySeconds = draft.expirySeconds,
+            entryTimingLabel = draft.entryTimingLabel,
+            entryWindowSecondsBeforeClose = 5,
+            riskFilter = "Voice-confirmed rule filter",
+            enabled = true,
+            builtIn = false,
+        )
+        saveStrategy(strat, activateAfterSave = true)
+        _voiceDraftState.value = UiState.Idle
+    }
+
+    fun toggleStrategyEnabled(strategy: TradingStrategy) {
+        viewModelScope.launch {
+            val updated = strategy.copy(userId = userId, enabled = !strategy.enabled)
+            firestoreRepo.saveStrategy(updated)
+                .onFailure { err ->
+                    _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Unable to update strategy."))
+                }
+        }
+    }
+
+    fun deleteStrategy(strategyId: String) {
+        viewModelScope.launch {
+            firestoreRepo.deleteStrategy(strategyId)
+                .onSuccess { _toastMessage.tryEmit("Custom strategy deleted.") }
+                .onFailure { err -> _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Unable to delete strategy.")) }
+        }
+    }
+
+    fun runBacktest(strategy: TradingStrategy) {
+        val series = TechnicalAnalysisEngine.generateSampleSeries(_selectedAsset.value, strategy.timeframeSeconds, count = 120)
+        val result = TechnicalAnalysisEngine.runBacktest(series, strategy)
+        _backtestResult.value = strategy.name to result
+        // Persist backtest stats to cloud copy so confidence scores remain grounded in real runs
+        viewModelScope.launch {
+            firestoreRepo.saveStrategy(
+                strategy.copy(
+                    userId = userId,
+                    totalBacktestTrades = result.totalSignals,
+                    backtestWinRate = result.winRatePct,
+                )
+            )
+        }
+    }
+
+    fun clearBacktestResult() {
+        _backtestResult.value = null
+    }
+
+    fun saveCurrentSignalToHistory() {
+        val sig = _currentSignal.value.copy(userId = userId)
+        viewModelScope.launch {
+            firestoreRepo.recordSignal(sig)
+                .onSuccess { _toastMessage.tryEmit("Signal logged to history.") }
+                .onFailure { err -> _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Failed to log signal.")) }
+        }
+    }
+
+    fun markSignalOutcome(signalId: String, status: SignalStatus, notes: String = "Verified by user") {
+        viewModelScope.launch {
+            firestoreRepo.updateSignalOutcome(signalId, status, notes)
+                .onSuccess { _toastMessage.tryEmit("Signal marked ${status.name}.") }
+                .onFailure { err -> _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Failed to update signal.")) }
+        }
+    }
+
+    fun deleteSignal(signalId: String) {
+        viewModelScope.launch {
+            firestoreRepo.deleteSignal(signalId)
+                .onFailure { err -> _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Failed to delete signal.")) }
+        }
+    }
+
+    fun addJournalEntry(entry: JournalEntry) {
+        viewModelScope.launch {
+            firestoreRepo.addJournalEntry(entry.copy(userId = userId))
+                .onSuccess { _toastMessage.tryEmit("Journal entry saved.") }
+                .onFailure { err -> _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Failed to save journal entry.")) }
+        }
+    }
+
+    fun deleteJournalEntry(entryId: String) {
+        viewModelScope.launch {
+            firestoreRepo.deleteJournalEntry(entryId)
+                .onSuccess { _toastMessage.tryEmit("Journal entry removed.") }
+                .onFailure { err -> _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Failed to remove entry.")) }
+        }
+    }
+
+    fun updateRiskSettings(
+        dailyRiskLimitPct: Double,
+        maxConsecutiveLosses: Int,
+        cooldownMinutes: Int,
+        sessionLimitTrades: Int,
+    ) {
+        viewModelScope.launch {
+            firestoreRepo.updateProfileFields(
+                mapOf(
+                    "dailyRiskLimitPct" to dailyRiskLimitPct.coerceIn(0.1, 100.0),
+                    "maxConsecutiveLosses" to maxConsecutiveLosses.coerceIn(1, 50),
+                    "cooldownMinutes" to cooldownMinutes.coerceIn(0, 1440),
+                    "sessionLimitTrades" to sessionLimitTrades.coerceIn(1, 500),
+                )
+            ).onSuccess { _toastMessage.tryEmit("Risk limits saved.") }
+                .onFailure { err -> _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Failed to save risk settings.")) }
+        }
+    }
+
+    fun updateVoiceSettings(
+        language: VoiceLanguage,
+        enabled: Boolean,
+        gender: VoiceGender,
+        volume: Double,
+    ) {
+        ScannerStateBus.updateMarketState(voiceAlertsEnabled = enabled)
+        viewModelScope.launch {
+            prefsRepo.setVoiceLanguage(language.code)
+            firestoreRepo.updateProfileFields(
+                mapOf(
+                    "voiceLanguage" to language.code,
+                    "voiceAlertsEnabled" to enabled,
+                    "voiceGender" to gender.name,
+                    "alertVolume" to volume.coerceIn(0.0, 1.0),
+                )
+            ).onSuccess { _toastMessage.tryEmit("Voice settings updated.") }
+                .onFailure { err -> _toastMessage.tryEmit(userFriendlyFirestoreMessage(err, "Failed to update voice settings.")) }
+        }
+    }
+
+    fun saveChartRegion(rect: ChartRegionRect) {
+        viewModelScope.launch {
+            prefsRepo.saveChartRegion(rect)
+            _toastMessage.tryEmit("Chart scan region calibrated.")
+        }
+    }
+
+    fun updateAppSettings(batterySaver: Boolean, intervalMs: Int, localOnly: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setBatterySaverScan(batterySaver)
+            prefsRepo.setScanIntervalMs(intervalMs)
+            prefsRepo.setLocalOnlyPrivacy(localOnly)
+            _toastMessage.tryEmit("Terminal settings saved.")
+        }
+    }
+
+    fun emitToast(message: String) {
+        _toastMessage.tryEmit(message)
+    }
+}
