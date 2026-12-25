@@ -146,16 +146,26 @@ fun LiveScannerScreen(
                 Column {
                     Text("Live Scanner", style = MaterialTheme.typography.headlineLarge, color = TextPrimary)
                     Text(
-                        "${scanner.detectedPlatform} • ${scanner.currentAsset}",
+                        when {
+                            scanner.captureStatus == CaptureStatus.IDLE -> "Start bot to detect chart"
+                            scanner.chartSwitching -> "Switching chart..."
+                            else -> "${scanner.detectedPlatform} • ${scanner.currentAsset}"
+                        },
                         style = MaterialTheme.typography.labelMedium,
-                        color = ElectricCyan,
+                        color = if (scanner.chartSwitching) WarningAmber else ElectricCyan,
                     )
                 }
                 StatusDotPill(
-                    label = scanner.captureStatus.label.uppercase(),
-                    activeColor = when (scanner.captureStatus) {
-                        CaptureStatus.CAPTURING -> SignalCall
-                        CaptureStatus.PAUSED -> WarningAmber
+                    label = when {
+                        scanner.chartSwitching -> "SWITCHING"
+                        scanner.captureStatus == CaptureStatus.IDLE -> "BOT OFF"
+                        else -> scanner.captureStatus.label.uppercase()
+                    },
+                    activeColor = when {
+                        scanner.chartSwitching -> WarningAmber
+                        scanner.captureStatus == CaptureStatus.CAPTURING -> SignalCall
+                        scanner.captureStatus == CaptureStatus.PAUSED -> WarningAmber
+                        scanner.captureStatus == CaptureStatus.IDLE -> TextSecondary
                         else -> ElectricCyan
                     },
                 )

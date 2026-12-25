@@ -35,6 +35,7 @@ class ScreenScanService : Service() {
     private var backgroundHandler: Handler? = null
     private var isPaused = false
     private var lastCaptureMs = 0L
+    private var lastSignature: IntArray? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -66,6 +67,8 @@ class ScreenScanService : Service() {
             }
             ACTION_START -> {
                 isPaused = false
+                lastCaptureMs = 0L
+                lastSignature = null
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 @Suppress("DEPRECATION")
                 val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -121,7 +124,7 @@ class ScreenScanService : Service() {
                         return@setOnImageAvailableListener
                     }
                     val now = System.currentTimeMillis()
-                    if (now - lastCaptureMs < 1500L) {
+                    if (now - lastCaptureMs < 450L) {
                         reader.acquireLatestImage()?.close()
                         return@setOnImageAvailableListener
                     }
@@ -140,7 +143,19 @@ class ScreenScanService : Service() {
                         bitmap.copyPixelsFromBuffer(buffer)
                         val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
                         if (cropped !== bitmap) bitmap.recycle()
-                        ScannerStateBus.publishFrame(cropped)
+
+                        val sig = computeSignature(cropped)
+                        val prev = lastSignature
+                        val changeScore = if (prev == null) 1f else computeDiff(prev, sig)
+                        val isFirstOrSwitch = prev == null || changeScore >= 0.085f
+                        if (isFirstOrSwitch) {
+                            lastSignature = sig
+                        }
+                        ScannerStateBus.publishFrame(
+                            bitmap = cropped,
+                            significantChange = isFirstOrSwitch,
+                            changeScore = changeScore,
+                        )
                         lastCaptureMs = now
                     } catch (e: Exception) {
                         Log.w("ScreenScanService", "Frame read skipped: ${e.message}")
@@ -160,7 +175,11 @@ class ScreenScanService : Service() {
                 null,
                 backgroundHandler,
             )
-            ScannerStateBus.updateStatus(CaptureStatus.CAPTURING)
+            ScannerStateBus.updateStatus(CaptureStatus.CAPTURING, "Bot Live — reading chart...")
+            // Automatically connect & show the floating popup when recording starts
+            if (android.provider.Settings.canDrawOverlays(this)) {
+                FloatingScannerService.start(this)
+            }
         } catch (e: Exception) {
             Log.e("ScreenScanService", "Failed to start MediaProjection", e)
             ScannerStateBus.updateStatus(CaptureStatus.PERMISSION_REQUIRED)
@@ -168,7 +187,41 @@ class ScreenScanService : Service() {
         }
     }
 
+    private fun computeSignature(bmp: Bitmap): IntArray {
+        val grid = 16
+        val sig = IntArray(grid * grid)
+        val w = bmp.width.coerceAtLeast(1)
+        val h = bmp.height.coerceAtLeast(1)
+        // Focus top 65% where broker header, pair name, OTC tag, timeframe & active candles sit
+        val sampleH = (h * 0.65f).toInt().coerceAtLeast(1)
+        var idx = 0
+        for (gy in 0 until grid) {
+            val py = ((gy + 0.5f) / grid * sampleH).toInt().coerceIn(0, h - 1)
+            for (gx in 0 until grid) {
+                val px = ((gx + 0.5f) / grid * w).toInt().coerceIn(0, w - 1)
+                sig[idx++] = bmp.getPixel(px, py)
+            }
+        }
+        return sig
+    }
+
+    private fun computeDiff(a: IntArray, b: IntArray): Float {
+        if (a.size != b.size || a.isEmpty()) return 1f
+        var changed = 0
+        for (i in a.indices) {
+            val ca = a[i]
+            val cb = b[i]
+            val dr = kotlin.math.abs(((ca shr 16) and 0xFF) - ((cb shr 16) and 0xFF))
+            val dg = kotlin.math.abs(((ca shr 8) and 0xFF) - ((cb shr 8) and 0xFF))
+            val db = kotlin.math.abs((ca and 0xFF) - (cb and 0xFF))
+            if (dr + dg + db > 55) changed++
+        }
+        return changed.toFloat() / a.size.toFloat()
+    }
+
     private fun stopCaptureAndSelf() {
+        isRunning = false
+        lastSignature = null
         try {
             virtualDisplay?.release()
             imageReader?.close()
@@ -178,14 +231,14 @@ class ScreenScanService : Service() {
         virtualDisplay = null
         imageReader = null
         mediaProjection = null
-        ScannerStateBus.clearFrame()
-        ScannerStateBus.updateStatus(CaptureStatus.IDLE)
+        ScannerStateBus.resetToIdle()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
         isRunning = false
+        lastSignature = null
         try {
             virtualDisplay?.release()
             imageReader?.close()
@@ -193,7 +246,7 @@ class ScreenScanService : Service() {
             handlerThread?.quitSafely()
         } catch (_: Exception) {
         }
-        ScannerStateBus.updateStatus(CaptureStatus.IDLE)
+        ScannerStateBus.resetToIdle()
         super.onDestroy()
     }
 

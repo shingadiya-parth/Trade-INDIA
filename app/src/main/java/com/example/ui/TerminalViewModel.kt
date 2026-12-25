@@ -35,6 +35,7 @@ import com.example.scanner.ScannerCommand
 import com.example.scanner.ScannerStateBus
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -163,7 +164,7 @@ class TerminalViewModel(
     )
     val currentSignal: StateFlow<SignalRecord> = _currentSignal.asStateFlow()
 
-    private val _candleRemainingSeconds = MutableStateFlow(60)
+    private val _candleRemainingSeconds = MutableStateFlow(0)
     val candleRemainingSeconds: StateFlow<Int> = _candleRemainingSeconds.asStateFlow()
 
     // AI Vision, Voice Strategy & Explanation states
@@ -189,6 +190,9 @@ class TerminalViewModel(
     private var profileSeeded = false
     private var lastAutoAiScanMs = 0L
     private var aiScanInFlight = false
+    private var scanGeneration = 0L
+    private var activeAiScanJob: Job? = null
+    private var switchDebounceJob: Job? = null
     private var lastAutoSavedKey = ""
     private var lastAutoSavedAtMs = 0L
 
@@ -220,44 +224,62 @@ class TerminalViewModel(
             }
         }
 
-        // Synchronized UTC-aligned candle countdown + exact stop/expiry clocks
+        // UTC-aligned countdown + stop/expiry clocks ONLY run when the bot is actively started
         viewModelScope.launch {
             while (true) {
-                val tf = _selectedTimeframeSeconds.value.coerceAtLeast(5)
-                val exp = activeStrategy.value.expirySeconds.coerceAtLeast(tf)
-                val nowMs = System.currentTimeMillis()
-                val nowSec = nowMs / 1000L
-                val remaining = (tf - (nowSec % tf)).toInt().coerceIn(1, tf)
-                val candleCloseMs = nowMs + remaining * 1000L
-                val expiryMs = candleCloseMs + exp * 1000L
-                _candleRemainingSeconds.value = remaining
-                ScannerStateBus.updateMarketState(
-                    platform = _selectedPlatform.value,
-                    asset = _selectedAsset.value,
-                    marketType = _selectedMarketType.value,
-                    timeframeSeconds = tf,
-                    expirySeconds = exp,
-                    signal = _currentSignal.value.directionEnum(),
-                    confidenceScore = _currentSignal.value.confidenceScore,
-                    countdownSeconds = remaining,
-                    candleCloseTimeLabel = ScannerStateBus.formatClock(candleCloseMs),
-                    candleExpiryTimeLabel = ScannerStateBus.formatClock(expiryMs),
-                )
+                val snap = ScannerStateBus.snapshot.value
+                val botRunning = snap.captureStatus == CaptureStatus.CAPTURING ||
+                    snap.captureStatus == CaptureStatus.ANALYZING ||
+                    snap.captureStatus == CaptureStatus.PAUSED
+                if (botRunning) {
+                    val tf = (if (snap.timeframeSeconds > 0) snap.timeframeSeconds else _selectedTimeframeSeconds.value).coerceAtLeast(5)
+                    val exp = activeStrategy.value.expirySeconds.coerceAtLeast(tf)
+                    val nowMs = System.currentTimeMillis()
+                    val nowSec = nowMs / 1000L
+                    val remaining = (tf - (nowSec % tf)).toInt().coerceIn(1, tf)
+                    val candleCloseMs = nowMs + remaining * 1000L
+                    val expiryMs = candleCloseMs + exp * 1000L
+                    _candleRemainingSeconds.value = remaining
+                    ScannerStateBus.updateMarketState(
+                        timeframeSeconds = tf,
+                        expirySeconds = exp,
+                        countdownSeconds = remaining,
+                        candleCloseTimeLabel = ScannerStateBus.formatClock(candleCloseMs),
+                        candleExpiryTimeLabel = ScannerStateBus.formatClock(expiryMs),
+                    )
+                } else {
+                    _candleRemainingSeconds.value = 0
+                }
                 delay(1000L)
             }
         }
 
-        // Automatically run Gemini AI chart vision when live MediaProjection frames arrive (throttled)
+        // Fast visual chart-switch detection + low-latency auto AI vision loop
         viewModelScope.launch {
-            ScannerStateBus.latestFrame.collect { frame ->
-                if (frame == null) return@collect
+            ScannerStateBus.frameEvents.collect { event ->
                 val status = ScannerStateBus.snapshot.value.captureStatus
-                if (status == CaptureStatus.PAUSED || status == CaptureStatus.IDLE) return@collect
+                if (status == CaptureStatus.PAUSED || status == CaptureStatus.IDLE || status == CaptureStatus.PERMISSION_REQUIRED) {
+                    return@collect
+                }
                 val now = System.currentTimeMillis()
-                val minGap = scanIntervalMs.value.coerceAtLeast(6000).toLong()
-                if (!aiScanInFlight && (now - lastAutoAiScanMs >= minGap)) {
-                    lastAutoAiScanMs = now
-                    analyzeChartBitmap(frame)
+                if (event.significantChange) {
+                    // User switched chart / broker / timeframe: cancel stale read & scan immediately after short settle delay
+                    ScannerStateBus.markChartSwitching()
+                    scanGeneration++
+                    activeAiScanJob?.cancel()
+                    aiScanInFlight = false
+                    switchDebounceJob?.cancel()
+                    switchDebounceJob = viewModelScope.launch {
+                        delay(350L)
+                        lastAutoAiScanMs = System.currentTimeMillis()
+                        analyzeChartBitmap(event.bitmap, fastAuto = true)
+                    }
+                } else {
+                    val minGap = scanIntervalMs.value.coerceIn(2500, 5000).toLong()
+                    if (!aiScanInFlight && (now - lastAutoAiScanMs >= minGap)) {
+                        lastAutoAiScanMs = now
+                        analyzeChartBitmap(event.bitmap, fastAuto = true)
+                    }
                 }
             }
         }
@@ -268,15 +290,31 @@ class TerminalViewModel(
                 when (cmd) {
                     ScannerCommand.ScanNowRequested -> {
                         val latest = ScannerStateBus.latestFrame.value
-                        if (latest != null && !aiScanInFlight) {
+                        if (latest != null) {
+                            scanGeneration++
+                            activeAiScanJob?.cancel()
+                            aiScanInFlight = false
                             lastAutoAiScanMs = System.currentTimeMillis()
-                            analyzeChartBitmap(latest)
+                            analyzeChartBitmap(latest, fastAuto = true)
                         } else {
-                            refreshAnalysis()
+                            ScannerStateBus.updateStatus(CaptureStatus.IDLE, "Start capture first")
                         }
                     }
-                    ScannerCommand.StopRequested -> ScannerStateBus.updateStatus(CaptureStatus.IDLE)
-                    ScannerCommand.PauseRequested -> ScannerStateBus.updateStatus(CaptureStatus.PAUSED)
+                    ScannerCommand.StopRequested -> {
+                        scanGeneration++
+                        activeAiScanJob?.cancel()
+                        switchDebounceJob?.cancel()
+                        aiScanInFlight = false
+                        _candleRemainingSeconds.value = 0
+                        ScannerStateBus.resetToIdle()
+                    }
+                    ScannerCommand.PauseRequested -> {
+                        scanGeneration++
+                        activeAiScanJob?.cancel()
+                        switchDebounceJob?.cancel()
+                        aiScanInFlight = false
+                        ScannerStateBus.updateStatus(CaptureStatus.PAUSED)
+                    }
                     ScannerCommand.ResumeRequested -> ScannerStateBus.updateStatus(CaptureStatus.CAPTURING)
                     else -> {}
                 }
@@ -346,41 +384,51 @@ class TerminalViewModel(
         )
     }
 
-    fun analyzeChartBitmap(bitmap: Bitmap) {
-        if (aiScanInFlight) return
+    fun analyzeChartBitmap(bitmap: Bitmap, fastAuto: Boolean = false) {
+        if (aiScanInFlight && !fastAuto) return
+        if (fastAuto) {
+            activeAiScanJob?.cancel()
+        }
+        val myGeneration = ++scanGeneration
         aiScanInFlight = true
         _selectedChartBitmap.value = bitmap
         _visionState.value = UiState.Loading
-        ScannerStateBus.updateStatus(CaptureStatus.ANALYZING, "Reading chart...")
-        viewModelScope.launch {
+        ScannerStateBus.updateStatus(
+            CaptureStatus.ANALYZING,
+            if (fastAuto) "Fast reading chart..." else "Reading chart...",
+        )
+        activeAiScanJob = viewModelScope.launch {
             try {
+                val snap = ScannerStateBus.snapshot.value
                 val result = aiRepo.analyzeChartImage(
                     bitmap = bitmap,
-                    platformHint = _selectedPlatform.value,
-                    assetHint = _selectedAsset.value,
-                    timeframeSeconds = _selectedTimeframeSeconds.value,
+                    platformHint = if (snap.chartDetected) snap.detectedPlatform else "",
+                    assetHint = if (snap.chartDetected) snap.currentAsset else "",
+                    timeframeSeconds = if (snap.timeframeSeconds > 0) snap.timeframeSeconds else _selectedTimeframeSeconds.value,
                     activeStrategyName = activeStrategy.value.name,
+                    fastMode = fastAuto,
                 )
+                if (myGeneration != scanGeneration) return@launch
                 ScannerStateBus.finishAnalysis()
                 result.onSuccess { vision ->
                     _visionState.value = UiState.Success(vision)
                     val detectedPlatform = if (vision.detectedPlatform.isNotBlank() && !vision.detectedPlatform.equals("Unknown", true)) {
                         vision.detectedPlatform
-                    } else _selectedPlatform.value
+                    } else if (snap.chartDetected) snap.detectedPlatform else "Unknown"
                     val detectedAsset = if (vision.assetPair.isNotBlank() && !vision.assetPair.equals("Unknown", true)) {
                         vision.assetPair
-                    } else _selectedAsset.value
+                    } else if (snap.chartDetected) snap.currentAsset else "Unknown"
                     val detectedTf = if (vision.timeframeSeconds in listOf(5, 15, 30, 60, 300, 900, 1800, 3600)) {
                         vision.timeframeSeconds
-                    } else _selectedTimeframeSeconds.value
+                    } else if (snap.timeframeSeconds > 0) snap.timeframeSeconds else _selectedTimeframeSeconds.value
                     val detectedMarket = when (vision.marketType.uppercase()) {
                         "OTC" -> MarketType.OTC
                         "REGULAR" -> MarketType.REGULAR
                         else -> _selectedMarketType.value
                     }
 
-                    _selectedPlatform.value = detectedPlatform
-                    _selectedAsset.value = detectedAsset
+                    if (!detectedPlatform.equals("Unknown", true)) _selectedPlatform.value = detectedPlatform
+                    if (!detectedAsset.equals("Unknown", true)) _selectedAsset.value = detectedAsset
                     _selectedMarketType.value = detectedMarket
                     _selectedTimeframeSeconds.value = detectedTf
 
@@ -390,6 +438,7 @@ class TerminalViewModel(
                     } else {
                         (detectedTf - ((nowMs / 1000L) % detectedTf)).toInt().coerceIn(1, detectedTf)
                     }
+                    _candleRemainingSeconds.value = remaining
                     val closeMs = nowMs + remaining * 1000L
                     val expiryMs = closeMs + activeStrategy.value.expirySeconds * 1000L
                     val closeLabel = ScannerStateBus.formatClock(closeMs)
@@ -441,8 +490,12 @@ class TerminalViewModel(
                     _visionState.value = UiState.Error(msg)
                     ScannerStateBus.recordScanError(msg)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
-                aiScanInFlight = false
+                if (myGeneration == scanGeneration) {
+                    aiScanInFlight = false
+                }
             }
         }
     }

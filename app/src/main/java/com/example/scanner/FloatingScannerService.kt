@@ -160,14 +160,14 @@ class FloatingScannerService : Service() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         assetNameText = TextView(this).apply {
-            text = "EUR/USD"
+            text = "—"
             setTextColor(Color.parseColor("#F1F5FA"))
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
         }
         platformTagText = TextView(this).apply {
-            text = "Detecting chart..."
+            text = "Start bot to read chart"
             setTextColor(Color.parseColor("#00E5FF"))
             textSize = 10f
             maxLines = 1
@@ -198,7 +198,7 @@ class FloatingScannerService : Service() {
             ).apply { topMargin = dp(6) }
         }
         timeframeClockText = TextView(this).apply {
-            text = "TF 1m  •  00:42"
+            text = "TF —  •  --:--"
             setTextColor(Color.parseColor("#00E5FF"))
             textSize = 11f
             typeface = Typeface.MONOSPACE
@@ -315,7 +315,9 @@ class FloatingScannerService : Service() {
             ScannerStateBus.snapshot.collectLatest { snap ->
                 val isLive = snap.captureStatus == CaptureStatus.CAPTURING
                 val isReading = snap.captureStatus == CaptureStatus.ANALYZING
+                val isBotOff = snap.captureStatus == CaptureStatus.IDLE || snap.captureStatus == CaptureStatus.PERMISSION_REQUIRED
                 val statusColor = when {
+                    snap.chartSwitching -> "#FFB74D"
                     isReading -> "#00E5FF"
                     isLive && snap.lastCaptureHealthy -> "#00E676"
                     isLive -> "#FFB74D"
@@ -323,10 +325,11 @@ class FloatingScannerService : Service() {
                     else -> "#8C9BB5"
                 }
                 val shortState = when {
+                    snap.chartSwitching -> "● SWITCHING..."
                     isReading -> "● READING AI"
                     isLive -> "● LIVE"
                     snap.captureStatus == CaptureStatus.PAUSED -> "● PAUSED"
-                    else -> "● ${snap.captureStatus.label.uppercase()}"
+                    else -> "● BOT OFF"
                 }
                 statusBadgeText?.text = shortState
                 statusBadgeText?.setTextColor(Color.parseColor(statusColor))
@@ -339,19 +342,25 @@ class FloatingScannerService : Service() {
                 )
                 countersText?.text = "F:${snap.framesCapturedCount}  AI:${snap.aiScansCompletedCount}"
 
-                assetNameText?.text = snap.currentAsset
-                val confTag = if (snap.platformConfidence.isNotBlank()) " • ${snap.platformConfidence}" else ""
-                platformTagText?.text = "${snap.detectedPlatform}${if (snap.chartDetected) " ✓" else ""}$confTag"
-
-                val (sigColor, sigBg) = when (snap.currentSignal) {
-                    SignalDirection.CALL -> "#00E676" to "#072D1F"
-                    SignalDirection.PUT -> "#FF3B5C" to "#330F1A"
-                    SignalDirection.WAIT -> "#8C9BB5" to "#1A2438"
+                assetNameText?.text = if (isBotOff) "—" else snap.currentAsset
+                val confTag = if (snap.platformConfidence.isNotBlank() && !isBotOff) " • ${snap.platformConfidence}" else ""
+                platformTagText?.text = when {
+                    isBotOff -> "Start bot to detect"
+                    snap.chartSwitching -> "Reading new chart..."
+                    else -> "${snap.detectedPlatform}${if (snap.chartDetected) " ✓" else ""}$confTag"
                 }
-                signalBadgeText?.text = when (snap.currentSignal) {
-                    SignalDirection.CALL -> "▲ CALL"
-                    SignalDirection.PUT -> "▼ PUT"
-                    SignalDirection.WAIT -> "WAIT"
+
+                val (sigColor, sigBg) = when {
+                    isBotOff -> "#8C9BB5" to "#1A2438"
+                    snap.currentSignal == SignalDirection.CALL -> "#00E676" to "#072D1F"
+                    snap.currentSignal == SignalDirection.PUT -> "#FF3B5C" to "#330F1A"
+                    else -> "#8C9BB5" to "#1A2438"
+                }
+                signalBadgeText?.text = when {
+                    isBotOff -> "OFF"
+                    snap.currentSignal == SignalDirection.CALL -> "▲ CALL"
+                    snap.currentSignal == SignalDirection.PUT -> "▼ PUT"
+                    else -> "WAIT"
                 }
                 signalBadgeText?.setTextColor(Color.parseColor(sigColor))
                 signalBadgeText?.background = roundedBg(sigBg, sigColor, radiusDp = 8)
@@ -359,12 +368,28 @@ class FloatingScannerService : Service() {
                 // Bubble tint reflects live signal instantly when collapsed
                 bubbleView?.background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(if (snap.currentSignal == SignalDirection.WAIT) "#00E5FF" else sigColor))
+                    setColor(
+                        Color.parseColor(
+                            when {
+                                snap.chartSwitching -> "#FFB74D"
+                                isBotOff || snap.currentSignal == SignalDirection.WAIT -> "#00E5FF"
+                                else -> sigColor
+                            }
+                        )
+                    )
                     setStroke(dp(2), Color.parseColor("#060B18"))
                 }
 
-                timeframeClockText?.text = "TF ${formatTimeframe(snap.timeframeSeconds)}  •  ${formatCountdown(snap.candleRemainingSeconds)}"
-                expiryStopText?.text = "Stop ${snap.candleCloseTimeLabel}  •  Exp ${snap.candleExpiryTimeLabel}"
+                timeframeClockText?.text = if (isBotOff || snap.timeframeSeconds <= 0) {
+                    "TF —  •  --:--"
+                } else {
+                    "TF ${formatTimeframe(snap.timeframeSeconds)}  •  ${formatCountdown(snap.candleRemainingSeconds)}"
+                }
+                expiryStopText?.text = if (isBotOff) {
+                    "Stop --:--:--  •  Exp --:--:--"
+                } else {
+                    "Stop ${snap.candleCloseTimeLabel}  •  Exp ${snap.candleExpiryTimeLabel}"
+                }
 
                 recentHeaderText?.text = "CAPTURED (${snap.signalsCapturedCount})"
                 val container = recentListContainer ?: return@collectLatest

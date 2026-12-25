@@ -273,7 +273,9 @@ private fun AuthenticatedTerminalHost(
         if (currentCount > lastSpokenScanCount) {
             lastSpokenScanCount = currentCount
             val dir = scanner.currentSignal
-            if (profile.voiceAlertsEnabled && (dir == com.example.data.SignalDirection.CALL || dir == com.example.data.SignalDirection.PUT)) {
+            val botActive = scanner.captureStatus != com.example.data.CaptureStatus.IDLE &&
+                scanner.captureStatus != com.example.data.CaptureStatus.PERMISSION_REQUIRED
+            if (botActive && profile.voiceAlertsEnabled && (dir == com.example.data.SignalDirection.CALL || dir == com.example.data.SignalDirection.PUT)) {
                 val lang = VoiceLanguage.fromCode(profile.voiceLanguage)
                 val tf = com.example.data.formatTimeframe(scanner.timeframeSeconds)
                 val msg = when (lang) {
@@ -379,7 +381,7 @@ private fun AuthenticatedTerminalHost(
                             onSelectAsset = { vm.selectAsset(it) },
                             onSelectMarketType = vm::selectMarketType,
                             onSelectTimeframe = vm::selectTimeframe,
-                            onAnalyzeBitmap = vm::analyzeChartBitmap,
+                            onAnalyzeBitmap = { vm.analyzeChartBitmap(it) },
                             onOpenFloating = { navController.navigate(AppRoutes.FLOATING_SCANNER) },
                             onOpenPlatforms = { navController.navigate(AppRoutes.PLATFORM_DETECTION) },
                             onOpenChartRecognition = { navController.navigate(AppRoutes.CHART_RECOGNITION) },

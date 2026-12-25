@@ -172,26 +172,43 @@ class GeminiAiRepository {
         assetHint: String,
         timeframeSeconds: Int,
         activeStrategyName: String,
+        fastMode: Boolean = false,
     ): Result<AiChartVisionResult> {
         return try {
-            val scaled = scaleBitmapIfNeeded(bitmap, maxDim = 1280)
+            val scaled = scaleBitmapIfNeeded(bitmap, maxDim = if (fastMode) 768 else 1280)
             val prompt = content {
                 image(scaled)
                 text(
-                    "Analyze this trading chart screenshot. " +
-                        "User hint (verify visually, do not blindly trust): Platform=$platformHint, " +
-                        "Asset=$assetHint, Timeframe=${formatTimeframeLong(timeframeSeconds)}, " +
-                        "Strategy=$activeStrategyName. " +
-                        "Identify visible platform chrome, asset pair, OTC label if shown, timeframe, visible indicators, " +
-                        "candlestick patterns, and CALL/PUT/WAIT recommendation."
+                    if (fastMode) {
+                        "Read this live trading chart quickly and accurately. Detect ONLY what is actually visible right now (do NOT guess prior charts): " +
+                            "trading platform name, EXACT asset/pair name including OTC if shown, marketType (REGULAR/OTC/UNKNOWN), " +
+                            "candle interval in seconds, countdown seconds left if shown, expiry time, and CALL/PUT/WAIT for strategy=$activeStrategyName."
+                    } else {
+                        "Analyze this trading chart screenshot. " +
+                            "Hint (verify visually, ignore if different): Platform=$platformHint, " +
+                            "Asset=$assetHint, Timeframe=${formatTimeframeLong(timeframeSeconds)}, " +
+                            "Strategy=$activeStrategyName. " +
+                            "Identify visible platform chrome, asset pair, OTC label if shown, timeframe, visible indicators, " +
+                            "candlestick patterns, and CALL/PUT/WAIT recommendation."
+                    }
                 )
             }
-            val rawJson = runWithFallback(primaryVisionModel, fallbackVisionModel) { model ->
-                val sb = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    sb.append(chunk.text.orEmpty())
+            val rawJson = if (fastMode) {
+                runWithFastFallback(fallbackVisionModel, primaryVisionModel) { model ->
+                    val sb = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        sb.append(chunk.text.orEmpty())
+                    }
+                    sb.toString()
                 }
-                sb.toString()
+            } else {
+                runWithFallback(primaryVisionModel, fallbackVisionModel) { model ->
+                    val sb = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        sb.append(chunk.text.orEmpty())
+                    }
+                    sb.toString()
+                }
             }
             val obj = JSONObject(rawJson)
             val dirRaw = obj.optString("suggestedDirection", "WAIT").uppercase()
@@ -227,6 +244,25 @@ class GeminiAiRepository {
             Log.e(TAG, "Chart vision analysis failed", e)
             Result.failure(e)
         }
+    }
+
+    private suspend fun <T> runWithFastFallback(
+        fastPrimary: GenerativeModel,
+        secondary: GenerativeModel,
+        block: suspend (GenerativeModel) -> T,
+    ): T {
+        try {
+            return withTimeout(12_000L) { block(fastPrimary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Fast vision timed out; retrying on secondary", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientFailure(e)) throw e
+            Log.w(TAG, "Fast vision hit transient error; retrying on secondary", e)
+        }
+        return withTimeout(22_000L) { block(secondary) }
     }
 
     suspend fun parseVoiceStrategy(spokenText: String, languageLabel: String): Result<VoiceStrategyDraft> {

@@ -110,11 +110,15 @@ fun DashboardScreen(
     onOpenSettings: () -> Unit,
     onOpenPlatforms: () -> Unit,
 ) {
-    val signalDir = currentSignal.directionEnum()
-    val accent = when (signalDir) {
-        SignalDirection.CALL -> SignalCall
-        SignalDirection.PUT -> SignalPut
-        SignalDirection.WAIT -> ElectricCyan
+    val botActive = scanner.captureStatus != CaptureStatus.IDLE &&
+        scanner.captureStatus != CaptureStatus.PERMISSION_REQUIRED
+    val signalDir = if (botActive) scanner.currentSignal else SignalDirection.WAIT
+    val accent = when {
+        !botActive -> ElectricCyan
+        scanner.chartSwitching -> WarningAmber
+        signalDir == SignalDirection.CALL -> SignalCall
+        signalDir == SignalDirection.PUT -> SignalPut
+        else -> ElectricCyan
     }
 
     LazyColumn(
@@ -153,17 +157,19 @@ fun DashboardScreen(
                     }
                 }
                 StatusDotPill(
-                    label = when (scanner.captureStatus) {
-                        CaptureStatus.CAPTURING -> "LIVE"
-                        CaptureStatus.ANALYZING -> "READING"
-                        CaptureStatus.PAUSED -> "PAUSED"
-                        else -> "READY"
+                    label = when {
+                        scanner.chartSwitching -> "SWITCHING"
+                        scanner.captureStatus == CaptureStatus.CAPTURING -> "LIVE"
+                        scanner.captureStatus == CaptureStatus.ANALYZING -> "READING"
+                        scanner.captureStatus == CaptureStatus.PAUSED -> "PAUSED"
+                        else -> "BOT OFF"
                     },
-                    activeColor = when (scanner.captureStatus) {
-                        CaptureStatus.CAPTURING -> SignalCall
-                        CaptureStatus.ANALYZING -> ElectricCyan
-                        CaptureStatus.PAUSED -> WarningAmber
-                        else -> ElectricCyan
+                    activeColor = when {
+                        scanner.chartSwitching -> WarningAmber
+                        scanner.captureStatus == CaptureStatus.CAPTURING -> SignalCall
+                        scanner.captureStatus == CaptureStatus.ANALYZING -> ElectricCyan
+                        scanner.captureStatus == CaptureStatus.PAUSED -> WarningAmber
+                        else -> TextSecondary
                     },
                 )
                 IconButton(onClick = onOpenSettings, modifier = Modifier.testTag("dashboard_settings_button")) {
@@ -172,34 +178,56 @@ fun DashboardScreen(
             }
         }
 
-        // CENTER: Large Floating AI Scanner Orb
+        // CENTER: Large Floating AI Scanner Orb (NO pre-started timer before bot starts!)
         item {
             ScannerHeroOrb(
+                botActive = botActive,
+                chartSwitching = scanner.chartSwitching,
                 captureStatus = scanner.captureStatus,
                 direction = signalDir,
                 countdownSeconds = countdownSeconds,
-                asset = selectedAsset,
-                timeframeLabel = formatTimeframe(selectedTimeframeSeconds),
-                closeTimeLabel = scanner.candleCloseTimeLabel,
-                expiryTimeLabel = scanner.candleExpiryTimeLabel,
-                onTapScan = onRefreshAnalysis,
+                asset = if (botActive) scanner.currentAsset else "—",
+                timeframeLabel = if (botActive && scanner.timeframeSeconds > 0) formatTimeframe(scanner.timeframeSeconds) else "—",
+                closeTimeLabel = if (botActive) scanner.candleCloseTimeLabel else "--:--:--",
+                expiryTimeLabel = if (botActive) scanner.candleExpiryTimeLabel else "--:--:--",
+                onTapScan = { if (botActive) onRefreshAnalysis() else onOpenScanner() },
                 onTapLive = onOpenScanner,
             )
         }
 
-        // LIVE TELEMETRY: Chart, TF, Stop/Expiry, Frame/AI/Signal counts
+        // LIVE TELEMETRY: Hidden until bot starts so no fake/pre-filled platform or timer shows
         item {
             GlassPanel(contentPadding = 14) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    MetricCell("Platform", selectedPlatform, ElectricCyan, Modifier.weight(1.25f).clickable { onOpenPlatforms() })
-                    MetricCell("Asset", selectedAsset, TextPrimary, Modifier.weight(1.05f))
-                    MetricCell("TF", formatTimeframe(selectedTimeframeSeconds), TextPrimary, Modifier.weight(0.55f))
-                    MetricCell("Timer", formatCountdown(countdownSeconds), accent, Modifier.weight(0.75f))
+                    MetricCell(
+                        "Platform",
+                        if (botActive) scanner.detectedPlatform else "—",
+                        if (botActive) ElectricCyan else TextSecondary,
+                        Modifier.weight(1.25f).clickable { onOpenPlatforms() },
+                    )
+                    MetricCell(
+                        "Asset",
+                        if (botActive) scanner.currentAsset else "—",
+                        if (botActive) TextPrimary else TextSecondary,
+                        Modifier.weight(1.05f),
+                    )
+                    MetricCell(
+                        "TF",
+                        if (botActive && scanner.timeframeSeconds > 0) formatTimeframe(scanner.timeframeSeconds) else "—",
+                        if (botActive) TextPrimary else TextSecondary,
+                        Modifier.weight(0.55f),
+                    )
+                    MetricCell(
+                        "Timer",
+                        if (botActive && countdownSeconds > 0) formatCountdown(countdownSeconds) else "--:--",
+                        if (botActive) accent else TextSecondary,
+                        Modifier.weight(0.75f),
+                    )
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    MetricCell("Stop", scanner.candleCloseTimeLabel, WarningAmber, Modifier.weight(1f))
-                    MetricCell("Expiry", scanner.candleExpiryTimeLabel, ElectricCyan, Modifier.weight(1f))
+                    MetricCell("Stop", if (botActive) scanner.candleCloseTimeLabel else "--:--:--", if (botActive) WarningAmber else TextSecondary, Modifier.weight(1f))
+                    MetricCell("Expiry", if (botActive) scanner.candleExpiryTimeLabel else "--:--:--", if (botActive) ElectricCyan else TextSecondary, Modifier.weight(1f))
                     MetricCell("Frames", "${scanner.framesCapturedCount}", TextPrimary, Modifier.weight(0.7f))
                     MetricCell("AI", "${scanner.aiScansCompletedCount}", if (scanner.aiScansCompletedCount > 0) SignalCall else TextSecondary, Modifier.weight(0.55f))
                     MetricCell("Signals", "${scanner.signalsCapturedCount}", SignalCall, Modifier.weight(0.7f))
@@ -207,10 +235,10 @@ fun DashboardScreen(
             }
         }
 
-        // SIGNAL CARD: CALL / PUT / WAIT
+        // SIGNAL CARD: CALL / PUT / WAIT (only displays detected chart once bot is started)
         item {
             GlassPanel(
-                borderColor = accent.copy(alpha = 0.7f),
+                borderColor = accent.copy(alpha = if (botActive) 0.7f else 0.35f),
                 contentPadding = 16,
             ) {
                 Row(
@@ -220,14 +248,28 @@ fun DashboardScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "$selectedAsset  •  ${formatTimeframe(selectedTimeframeSeconds)}",
+                            text = if (botActive) {
+                                val tfTxt = if (scanner.timeframeSeconds > 0) formatTimeframe(scanner.timeframeSeconds) else "—"
+                                "${scanner.currentAsset}  •  $tfTxt"
+                            } else {
+                                "Bot Stopped"
+                            },
                             style = MaterialTheme.typography.headlineMedium,
-                            color = TextPrimary,
+                            color = if (botActive) TextPrimary else TextSecondary,
                         )
                         Text(
-                            text = if (scanner.chartDetected) "$selectedPlatform ✓" else scanner.scanStatusNote,
+                            text = when {
+                                !botActive -> "Tap Start Bot to detect chart"
+                                scanner.chartSwitching -> "Switching chart..."
+                                scanner.chartDetected -> "${scanner.detectedPlatform} ✓"
+                                else -> scanner.scanStatusNote
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (scanner.chartDetected) SignalCall else TextSecondary,
+                            color = when {
+                                scanner.chartSwitching -> WarningAmber
+                                botActive && scanner.chartDetected -> SignalCall
+                                else -> TextSecondary
+                            },
                         )
                     }
                     SignalBadge(direction = signalDir)
@@ -240,23 +282,23 @@ fun DashboardScreen(
                     MetricCell("Strategy", activeStrategy.name, ElectricCyan, Modifier.weight(1.4f))
                     MetricCell(
                         "Score",
-                        if (currentSignal.confidenceScore > 0.0) "${currentSignal.confidenceScore.toInt()}%" else "—",
+                        if (botActive && currentSignal.confidenceScore > 0.0) "${currentSignal.confidenceScore.toInt()}%" else "—",
                         accent,
                         Modifier.weight(0.55f),
                     )
-                    MetricCell("Pattern", currentSignal.candlePattern, TextPrimary, Modifier.weight(1f))
+                    MetricCell("Pattern", if (botActive) currentSignal.candlePattern else "—", TextPrimary, Modifier.weight(1f))
                 }
                 Spacer(Modifier.height(12.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
-                        onClick = onSaveSignal,
+                        onClick = { if (botActive) onSaveSignal() else onOpenScanner() },
                         modifier = Modifier.weight(1f).height(48.dp).testTag("save_signal_button"),
-                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = ObsidianBg),
+                        colors = ButtonDefaults.buttonColors(containerColor = if (botActive) accent else ElectricCyan, contentColor = ObsidianBg),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Icon(Icons.Filled.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(if (botActive) Icons.Filled.BookmarkAdd else Icons.Filled.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Log", fontWeight = FontWeight.Bold)
+                        Text(if (botActive) "Log" else "Start Bot", fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(
                         onClick = onOpenSignalCenter,
@@ -369,6 +411,8 @@ fun DashboardScreen(
 
 @Composable
 private fun ScannerHeroOrb(
+    botActive: Boolean,
+    chartSwitching: Boolean,
     captureStatus: CaptureStatus,
     direction: SignalDirection,
     countdownSeconds: Int,
@@ -386,15 +430,17 @@ private fun ScannerHeroOrb(
         animationSpec = infiniteRepeatable(tween(2200, easing = LinearEasing), RepeatMode.Restart),
         label = "ringScale",
     )
-    val accent = when (direction) {
-        SignalDirection.CALL -> SignalCall
-        SignalDirection.PUT -> SignalPut
-        SignalDirection.WAIT -> ElectricCyan
+    val accent = when {
+        !botActive -> ElectricCyan
+        chartSwitching -> WarningAmber
+        direction == SignalDirection.CALL -> SignalCall
+        direction == SignalDirection.PUT -> SignalPut
+        else -> ElectricCyan
     }
 
     GlassPanel(
         modifier = Modifier.fillMaxWidth(),
-        borderColor = accent.copy(alpha = 0.45f),
+        borderColor = accent.copy(alpha = if (botActive) 0.55f else 0.35f),
         fillColor = Color(0xCC0A1328),
         contentPadding = 16,
     ) {
@@ -415,21 +461,23 @@ private fun ScannerHeroOrb(
                     val maxR = size.minDimension / 2f
                     drawCircle(
                         brush = Brush.radialGradient(
-                            listOf(accent.copy(alpha = 0.25f), Color.Transparent),
+                            listOf(accent.copy(alpha = if (botActive) 0.25f else 0.12f), Color.Transparent),
                             center = c,
                             radius = maxR,
                         ),
                         radius = maxR,
                         center = c,
                     )
+                    if (botActive) {
+                        drawCircle(
+                            color = accent.copy(alpha = (1.05f - ringScale).coerceIn(0f, 0.7f)),
+                            radius = maxR * ringScale,
+                            center = c,
+                            style = Stroke(width = 2.5f),
+                        )
+                    }
                     drawCircle(
-                        color = accent.copy(alpha = (1.05f - ringScale).coerceIn(0f, 0.7f)),
-                        radius = maxR * ringScale,
-                        center = c,
-                        style = Stroke(width = 2.5f),
-                    )
-                    drawCircle(
-                        color = accent.copy(alpha = 0.55f),
+                        color = accent.copy(alpha = if (botActive) 0.55f else 0.35f),
                         radius = maxR * 0.68f,
                         center = c,
                         style = Stroke(width = 2f),
@@ -437,12 +485,16 @@ private fun ScannerHeroOrb(
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = formatCountdown(countdownSeconds),
+                        text = if (botActive && countdownSeconds > 0) formatCountdown(countdownSeconds) else "OFF",
                         style = MonoMetricLarge.copy(fontSize = androidx.compose.ui.unit.TextUnit(22f, androidx.compose.ui.unit.TextUnitType.Sp)),
-                        color = TextPrimary,
+                        color = if (botActive) TextPrimary else TextSecondary,
                     )
                     Text(
-                        text = direction.name,
+                        text = when {
+                            !botActive -> "TAP START"
+                            chartSwitching -> "SWITCH"
+                            else -> direction.name
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = accent,
                         fontWeight = FontWeight.Bold,
@@ -451,16 +503,24 @@ private fun ScannerHeroOrb(
             }
 
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(captureStatus.label.uppercase(), style = MaterialTheme.typography.labelSmall, color = ElectricCyan)
                 Text(
-                    text = "$asset • $timeframeLabel",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = TextPrimary,
+                    when {
+                        !botActive -> "BOT STANDBY"
+                        chartSwitching -> "SWITCHING CHART..."
+                        else -> captureStatus.label.uppercase()
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = accent,
                 )
                 Text(
-                    text = "Stop $closeTimeLabel • Exp $expiryTimeLabel",
+                    text = if (botActive) "$asset • $timeframeLabel" else "— • —",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = if (botActive) TextPrimary else TextSecondary,
+                )
+                Text(
+                    text = if (botActive) "Stop $closeTimeLabel • Exp $expiryTimeLabel" else "Stop --:--:-- • Exp --:--:--",
                     style = MaterialTheme.typography.labelSmall,
-                    color = WarningAmber,
+                    color = if (botActive) WarningAmber else TextSecondary,
                 )
                 Spacer(Modifier.height(2.dp))
                 Surface(

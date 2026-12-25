@@ -18,12 +18,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class CapturedFrameEvent(
+    val bitmap: Bitmap,
+    val timestampMs: Long,
+    val significantChange: Boolean,
+    val changeScore: Float,
+)
+
 object ScannerStateBus {
     private val _snapshot = MutableStateFlow(ScannerRuntimeSnapshot())
     val snapshot: StateFlow<ScannerRuntimeSnapshot> = _snapshot.asStateFlow()
 
     private val _latestFrame = MutableStateFlow<Bitmap?>(null)
     val latestFrame: StateFlow<Bitmap?> = _latestFrame.asStateFlow()
+
+    private val _frameEvents = MutableSharedFlow<CapturedFrameEvent>(extraBufferCapacity = 2)
+    val frameEvents: SharedFlow<CapturedFrameEvent> = _frameEvents.asSharedFlow()
 
     private val _commands = MutableSharedFlow<ScannerCommand>(extraBufferCapacity = 8)
     val commands: SharedFlow<ScannerCommand> = _commands.asSharedFlow()
@@ -36,6 +46,11 @@ object ScannerStateBus {
         clockFmt.format(Date(epochMs))
     }
 
+    fun isBotActive(): Boolean {
+        val status = _snapshot.value.captureStatus
+        return captureActive || status == CaptureStatus.CAPTURING || status == CaptureStatus.ANALYZING || status == CaptureStatus.PAUSED
+    }
+
     fun updateStatus(status: CaptureStatus, note: String? = null) {
         when (status) {
             CaptureStatus.CAPTURING -> captureActive = true
@@ -45,8 +60,41 @@ object ScannerStateBus {
         _snapshot.update {
             it.copy(
                 captureStatus = status,
+                chartSwitching = if (status == CaptureStatus.CAPTURING || status == CaptureStatus.IDLE || status == CaptureStatus.PAUSED) false else it.chartSwitching,
                 scanStatusNote = note ?: status.label,
             )
+        }
+    }
+
+    fun resetToIdle(note: String = "Bot Off") {
+        captureActive = false
+        _latestFrame.value = null
+        _snapshot.update { curr ->
+            curr.copy(
+                captureStatus = CaptureStatus.IDLE,
+                chartSwitching = false,
+                detectedPlatform = "—",
+                platformConfidence = "",
+                chartDetected = false,
+                currentAsset = "—",
+                marketType = MarketType.UNKNOWN,
+                timeframeSeconds = 0,
+                expirySeconds = 0,
+                candleCloseTimeLabel = "--:--:--",
+                candleExpiryTimeLabel = "--:--:--",
+                currentSignal = SignalDirection.WAIT,
+                confidenceScore = 0.0,
+                candleRemainingSeconds = 0,
+                lastCaptureHealthy = false,
+                scanStatusNote = note,
+            )
+        }
+    }
+
+    fun markChartSwitching() {
+        _snapshot.update { curr ->
+            if (curr.captureStatus == CaptureStatus.IDLE || curr.captureStatus == CaptureStatus.PAUSED) curr
+            else curr.copy(chartSwitching = true, scanStatusNote = "Switching chart...")
         }
     }
 
@@ -54,7 +102,7 @@ object ScannerStateBus {
         _snapshot.update { curr ->
             if (curr.captureStatus != CaptureStatus.ANALYZING) return@update curr
             val next = if (captureActive) CaptureStatus.CAPTURING else CaptureStatus.IDLE
-            curr.copy(captureStatus = next)
+            curr.copy(captureStatus = next, chartSwitching = false)
         }
     }
 
@@ -118,11 +166,11 @@ object ScannerStateBus {
     ) {
         val nowMs = System.currentTimeMillis()
         _snapshot.update { curr ->
-            val tf = if (timeframeSeconds > 0) timeframeSeconds else curr.timeframeSeconds
+            val tf = if (timeframeSeconds > 0) timeframeSeconds else curr.timeframeSeconds.coerceAtLeast(60)
             val cleanAsset = if (asset.isNotBlank() && !asset.equals("Unknown", true)) asset else curr.currentAsset
             val cleanPlatform = if (platform.isNotBlank() && !platform.equals("Unknown", true)) platform else curr.detectedPlatform
             val entry = CapturedSignalMini(
-                asset = cleanAsset,
+                asset = if (cleanAsset == "—") "Chart" else cleanAsset,
                 direction = signal,
                 timeframeLabel = formatTimeframe(tf),
                 timeLabel = formatClock(nowMs),
@@ -131,9 +179,10 @@ object ScannerStateBus {
             val nextRecent = (listOf(entry) + curr.recentSignals).take(5)
             val incSignal = if (signal == SignalDirection.CALL || signal == SignalDirection.PUT) 1 else 0
             curr.copy(
+                chartSwitching = false,
                 detectedPlatform = cleanPlatform,
                 platformConfidence = platformConfidence,
-                chartDetected = !asset.equals("Unknown", true) || !platform.equals("Unknown", true),
+                chartDetected = (asset.isNotBlank() && !asset.equals("Unknown", true)) || (platform.isNotBlank() && !platform.equals("Unknown", true)),
                 currentAsset = cleanAsset,
                 marketType = marketType,
                 timeframeSeconds = tf,
@@ -153,21 +202,24 @@ object ScannerStateBus {
     fun recordScanError(errorMessage: String) {
         _snapshot.update {
             it.copy(
+                chartSwitching = false,
                 lastCaptureHealthy = false,
                 scanStatusNote = errorMessage.take(36),
             )
         }
     }
 
-    fun publishFrame(bitmap: Bitmap) {
+    fun publishFrame(bitmap: Bitmap, significantChange: Boolean = false, changeScore: Float = 0f) {
+        val nowMs = System.currentTimeMillis()
         _latestFrame.value = bitmap
         _snapshot.update {
             it.copy(
-                lastFrameTimestampMs = System.currentTimeMillis(),
+                lastFrameTimestampMs = nowMs,
                 framesCapturedCount = it.framesCapturedCount + 1,
-                chartDetected = true,
+                chartSwitching = if (significantChange) true else it.chartSwitching,
             )
         }
+        _frameEvents.tryEmit(CapturedFrameEvent(bitmap, nowMs, significantChange, changeScore))
     }
 
     fun clearFrame() {

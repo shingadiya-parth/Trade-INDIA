@@ -185,10 +185,13 @@ fun FloatingScannerScreen(
 
             // Live popup preview mirroring FloatingScannerService
             item {
-                val bubbleColor = when (scanner.currentSignal) {
-                    SignalDirection.CALL -> SignalCall
-                    SignalDirection.PUT -> SignalPut
-                    SignalDirection.WAIT -> ElectricCyan
+                val isBotOff = scanner.captureStatus == com.example.data.CaptureStatus.IDLE ||
+                    scanner.captureStatus == com.example.data.CaptureStatus.PERMISSION_REQUIRED
+                val bubbleColor = when {
+                    scanner.chartSwitching -> WarningAmber
+                    isBotOff || scanner.currentSignal == SignalDirection.WAIT -> ElectricCyan
+                    scanner.currentSignal == SignalDirection.CALL -> SignalCall
+                    else -> SignalPut
                 }
                 GlassPanel {
                     Text("Live Preview", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
@@ -211,19 +214,32 @@ fun FloatingScannerScreen(
                         ) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("● ${scanner.captureStatus.label.uppercase()}", style = MaterialTheme.typography.labelSmall, color = SignalCall)
+                                    Text(
+                                        when {
+                                            scanner.chartSwitching -> "● SWITCHING..."
+                                            isBotOff -> "● BOT OFF"
+                                            else -> "● ${scanner.captureStatus.label.uppercase()}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (scanner.chartSwitching) WarningAmber else if (isBotOff) SignalWait else SignalCall,
+                                    )
                                     Text("F:${scanner.framesCapturedCount}  AI:${scanner.aiScansCompletedCount}", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                                 }
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                     Column {
-                                        Text(scanner.currentAsset, style = MaterialTheme.typography.titleMedium, color = TextPrimary, fontWeight = FontWeight.Bold)
                                         Text(
-                                            "${scanner.detectedPlatform}${if (scanner.chartDetected) " ✓" else ""}",
+                                            if (isBotOff) "—" else scanner.currentAsset,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Text(
+                                            if (isBotOff) "Start bot to detect" else "${scanner.detectedPlatform}${if (scanner.chartDetected) " ✓" else ""}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = ElectricCyan,
                                         )
                                     }
-                                    SignalBadge(scanner.currentSignal, compact = true)
+                                    SignalBadge(if (isBotOff) SignalDirection.WAIT else scanner.currentSignal, compact = true)
                                 }
                                 Surface(
                                     color = CyanContainer.copy(alpha = 0.35f),
@@ -232,12 +248,16 @@ fun FloatingScannerScreen(
                                 ) {
                                     Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
-                                            "TF ${formatTimeframe(scanner.timeframeSeconds)} • ${formatCountdown(countdownSeconds)}",
+                                            if (isBotOff || scanner.timeframeSeconds <= 0) {
+                                                "TF — • --:--"
+                                            } else {
+                                                "TF ${formatTimeframe(scanner.timeframeSeconds)} • ${formatCountdown(countdownSeconds)}"
+                                            },
                                             style = MaterialTheme.typography.labelMedium,
                                             color = ElectricCyan,
                                         )
                                         Text(
-                                            "Stop ${scanner.candleCloseTimeLabel} • Exp ${scanner.candleExpiryTimeLabel}",
+                                            if (isBotOff) "Stop --:--:-- • Exp --:--:--" else "Stop ${scanner.candleCloseTimeLabel} • Exp ${scanner.candleExpiryTimeLabel}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = WarningAmber,
                                         )
