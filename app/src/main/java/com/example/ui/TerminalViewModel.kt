@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.userFriendlyFirestoreMessage
+import com.example.data.ActiveTradeLock
 import com.example.data.AiChartVisionResult
 import com.example.data.BacktestResult
 import com.example.data.BuiltInStrategies
@@ -22,6 +23,7 @@ import com.example.data.SignalDirection
 import com.example.data.SignalRecord
 import com.example.data.SignalStatus
 import com.example.data.StrategyCategory
+import com.example.data.TradePhase
 import com.example.data.TradingStrategy
 import com.example.data.UiState
 import com.example.data.UserProfile
@@ -144,7 +146,7 @@ class TerminalViewModel(
     private val _selectedTimeframeSeconds = MutableStateFlow(60)
     val selectedTimeframeSeconds: StateFlow<Int> = _selectedTimeframeSeconds.asStateFlow()
 
-    private val _activeStrategyId = MutableStateFlow("ema_9_21")
+    private val _activeStrategyId = MutableStateFlow(BuiltInStrategies.AUTO_AI_ID)
     val activeStrategyId: StateFlow<String> = _activeStrategyId.asStateFlow()
 
     private val _candles = MutableStateFlow(TechnicalAnalysisEngine.generateSampleSeries("EUR/USD", 60))
@@ -193,6 +195,9 @@ class TerminalViewModel(
     private var scanGeneration = 0L
     private var activeAiScanJob: Job? = null
     private var switchDebounceJob: Job? = null
+    private var activeVerifyJob: Job? = null
+    private var activeTradeLock: ActiveTradeLock? = null
+    private val recentLessons = mutableListOf<String>()
     private var lastAutoSavedKey = ""
     private var lastAutoSavedAtMs = 0L
 
@@ -203,28 +208,42 @@ class TerminalViewModel(
                 .onFailure { _toastMessage.tryEmit("Profile sync pending: ${it.localizedMessage ?: "offline"}") }
         }
 
-        // Seed past captured count / recent mini-signals into floating popup from Firestore
+        // Seed past captured count / last 2 mini-signals + recent loss/win lessons from Firestore
         viewModelScope.launch {
             signalsState.collect { st ->
-                if (st is UiState.Success && st.data.isNotEmpty() && ScannerStateBus.snapshot.value.recentSignals.isEmpty()) {
-                    val minis = st.data.take(5).map { sig ->
-                        CapturedSignalMini(
-                            asset = sig.asset,
-                            direction = sig.directionEnum(),
-                            timeframeLabel = formatTimeframe(sig.timeframeSeconds),
-                            timeLabel = sig.createdAt?.toDate()?.let { ScannerStateBus.formatClock(it.time) } ?: "--:--:--",
-                            platform = sig.platform,
-                        )
+                if (st is UiState.Success && st.data.isNotEmpty()) {
+                    if (ScannerStateBus.snapshot.value.recentSignals.isEmpty()) {
+                        val minis = st.data.take(2).map { sig ->
+                            CapturedSignalMini(
+                                asset = sig.asset,
+                                direction = sig.directionEnum(),
+                                timeframeLabel = formatTimeframe(sig.timeframeSeconds),
+                                timeLabel = sig.createdAt?.toDate()?.let { ScannerStateBus.formatClock(it.time) } ?: "--:--:--",
+                                platform = sig.platform,
+                                outcomeStatus = if (sig.statusEnum() in listOf(SignalStatus.WON, SignalStatus.LOST)) sig.status else "",
+                                outcomeReason = sig.notes.take(65),
+                                strategyTag = sig.strategyName.take(24),
+                            )
+                        }
+                        val totalCaptured = st.data.count {
+                            it.directionEnum() == SignalDirection.CALL || it.directionEnum() == SignalDirection.PUT
+                        }
+                        ScannerStateBus.seedRecentSignals(minis, totalCaptured)
                     }
-                    val totalCaptured = st.data.count {
-                        it.directionEnum() == SignalDirection.CALL || it.directionEnum() == SignalDirection.PUT
+                    // Refresh compact self-learning memory from recent settled trades
+                    val loadedLessons = st.data
+                        .filter { it.statusEnum() in listOf(SignalStatus.WON, SignalStatus.LOST) && it.notes.isNotBlank() }
+                        .take(4)
+                        .map { "${it.asset} ${it.direction} ${it.status}: ${it.notes.take(75)}" }
+                    if (loadedLessons.isNotEmpty()) {
+                        recentLessons.clear()
+                        recentLessons.addAll(loadedLessons)
                     }
-                    ScannerStateBus.seedRecentSignals(minis, totalCaptured)
                 }
             }
         }
 
-        // UTC-aligned countdown + stop/expiry clocks ONLY run when the bot is actively started
+        // UTC-aligned countdown + stop/expiry clocks + trade-lock expiry auto-verification
         viewModelScope.launch {
             while (true) {
                 val snap = ScannerStateBus.snapshot.value
@@ -233,7 +252,7 @@ class TerminalViewModel(
                     snap.captureStatus == CaptureStatus.PAUSED
                 if (botRunning) {
                     val tf = (if (snap.timeframeSeconds > 0) snap.timeframeSeconds else _selectedTimeframeSeconds.value).coerceAtLeast(5)
-                    val exp = activeStrategy.value.expirySeconds.coerceAtLeast(tf)
+                    val exp = if (activeStrategy.value.id == BuiltInStrategies.AUTO_AI_ID) tf else activeStrategy.value.expirySeconds.coerceAtLeast(tf)
                     val nowMs = System.currentTimeMillis()
                     val nowSec = nowMs / 1000L
                     val remaining = (tf - (nowSec % tf)).toInt().coerceIn(1, tf)
@@ -247,6 +266,25 @@ class TerminalViewModel(
                         candleCloseTimeLabel = ScannerStateBus.formatClock(candleCloseMs),
                         candleExpiryTimeLabel = ScannerStateBus.formatClock(expiryMs),
                     )
+                    // Monitor active trade lock until expiry completes, then verify outcome automatically
+                    val lock = activeTradeLock
+                    if (lock != null && activeVerifyJob == null) {
+                        val lockRem = ((lock.expiryTimestampMs - nowMs) / 1000L).toInt()
+                        if (lockRem > 0) {
+                            ScannerStateBus.setTradeLockState(
+                                phase = TradePhase.LOCKED,
+                                direction = lock.direction,
+                                remainingSeconds = lockRem,
+                                strategyUsed = lock.strategyUsed,
+                                note = "Locked ${lock.direction.name} • ${lockRem}s",
+                            )
+                        } else {
+                            // Signal candle/expiry finished — audit actual GREEN/RED outcome from live chart!
+                            verifyCompletedTrade(lock)
+                        }
+                    } else if (lock == null && snap.tradePhase == TradePhase.IDLE) {
+                        ScannerStateBus.setTradeLockState(TradePhase.SCANNING)
+                    }
                 } else {
                     _candleRemainingSeconds.value = 0
                 }
@@ -263,7 +301,6 @@ class TerminalViewModel(
                 }
                 val now = System.currentTimeMillis()
                 if (event.significantChange) {
-                    // User switched chart / broker / timeframe: cancel stale read & scan immediately after short settle delay
                     ScannerStateBus.markChartSwitching()
                     scanGeneration++
                     activeAiScanJob?.cancel()
@@ -276,7 +313,7 @@ class TerminalViewModel(
                     }
                 } else {
                     val minGap = scanIntervalMs.value.coerceIn(2500, 5000).toLong()
-                    if (!aiScanInFlight && (now - lastAutoAiScanMs >= minGap)) {
+                    if (!aiScanInFlight && activeVerifyJob == null && (now - lastAutoAiScanMs >= minGap)) {
                         lastAutoAiScanMs = now
                         analyzeChartBitmap(event.bitmap, fastAuto = true)
                     }
@@ -284,7 +321,7 @@ class TerminalViewModel(
             }
         }
 
-        // Listen to commands emitted from FloatingScannerService
+        // Listen to commands emitted from FloatingScannerService / ScreenScanService
         viewModelScope.launch {
             ScannerStateBus.commands.collect { cmd ->
                 when (cmd) {
@@ -304,6 +341,9 @@ class TerminalViewModel(
                         scanGeneration++
                         activeAiScanJob?.cancel()
                         switchDebounceJob?.cancel()
+                        activeVerifyJob?.cancel()
+                        activeVerifyJob = null
+                        activeTradeLock = null
                         aiScanInFlight = false
                         _candleRemainingSeconds.value = 0
                         ScannerStateBus.resetToIdle()
@@ -384,6 +424,64 @@ class TerminalViewModel(
         )
     }
 
+    private fun verifyCompletedTrade(lock: ActiveTradeLock) {
+        ScannerStateBus.setTradeLockState(
+            phase = TradePhase.VERIFYING,
+            direction = lock.direction,
+            remainingSeconds = 0,
+            strategyUsed = lock.strategyUsed,
+            note = "Checking ${lock.direction.name} result...",
+        )
+        val bitmap = ScannerStateBus.latestFrame.value ?: _selectedChartBitmap.value
+        activeVerifyJob = viewModelScope.launch {
+            try {
+                if (bitmap != null) {
+                    val result = aiRepo.verifyTradeOutcome(
+                        bitmap = bitmap,
+                        expectedDirection = lock.direction,
+                        asset = lock.asset,
+                        timeframeSeconds = lock.timeframeSeconds,
+                        strategyUsed = lock.strategyUsed,
+                        entryPattern = lock.entryPattern,
+                        prevCandleSummary = lock.prevCandleSummary,
+                    )
+                    result.onSuccess { review ->
+                        val label = when (review.outcome) {
+                            SignalStatus.WON -> "WIN"
+                            SignalStatus.LOST -> "LOSS"
+                            else -> "DRAW"
+                        }
+                        val reason = review.failureReason.ifBlank { review.candleStrength.ifBlank { review.candleColor } }
+                        val richNotes = buildString {
+                            append("AUTO ").append(label)
+                            append(" | Candle: ").append(review.candleColor)
+                            if (review.candleStrength.isNotBlank()) append(" (").append(review.candleStrength).append(")")
+                            if (reason.isNotBlank()) append(" | Why: ").append(reason)
+                            if (review.prevCandleSummary.isNotBlank()) append(" | Prev: ").append(review.prevCandleSummary)
+                            if (review.nextCandleSummary.isNotBlank()) append(" | Next: ").append(review.nextCandleSummary)
+                            if (review.strategyNote.isNotBlank()) append(" | Strategy: ").append(review.strategyNote)
+                        }.take(495)
+                        lock.firestoreSignalId?.let { docId ->
+                            firestoreRepo.updateSignalOutcome(docId, review.outcome, richNotes)
+                        }
+                        recentLessons.add(0, "${lock.asset} ${lock.direction.name} $label: $reason")
+                        if (recentLessons.size > 5) recentLessons.removeAt(recentLessons.lastIndex)
+                        ScannerStateBus.recordOutcomeFeedback(label, reason, review.nextCandleSummary)
+                    }.onFailure {
+                        ScannerStateBus.recordOutcomeFeedback("EXPIRED", "Could not verify candle visually")
+                    }
+                } else {
+                    ScannerStateBus.recordOutcomeFeedback("EXPIRED", "No post-expiry frame captured")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                activeTradeLock = null
+                activeVerifyJob = null
+            }
+        }
+    }
+
     fun analyzeChartBitmap(bitmap: Bitmap, fastAuto: Boolean = false) {
         if (aiScanInFlight && !fastAuto) return
         if (fastAuto) {
@@ -393,9 +491,15 @@ class TerminalViewModel(
         aiScanInFlight = true
         _selectedChartBitmap.value = bitmap
         _visionState.value = UiState.Loading
+        val isLocked = activeTradeLock != null
+        val isAutoMode = activeStrategy.value.id == BuiltInStrategies.AUTO_AI_ID
         ScannerStateBus.updateStatus(
             CaptureStatus.ANALYZING,
-            if (fastAuto) "Fast reading chart..." else "Reading chart...",
+            when {
+                isLocked -> "Tracking active trade..."
+                fastAuto -> "Fast reading chart..."
+                else -> "Reading chart..."
+            },
         )
         activeAiScanJob = viewModelScope.launch {
             try {
@@ -407,6 +511,8 @@ class TerminalViewModel(
                     timeframeSeconds = if (snap.timeframeSeconds > 0) snap.timeframeSeconds else _selectedTimeframeSeconds.value,
                     activeStrategyName = activeStrategy.value.name,
                     fastMode = fastAuto,
+                    autoStrategyMode = isAutoMode,
+                    recentLessons = recentLessons.toList(),
                 )
                 if (myGeneration != scanGeneration) return@launch
                 ScannerStateBus.finishAnalysis()
@@ -440,9 +546,20 @@ class TerminalViewModel(
                     }
                     _candleRemainingSeconds.value = remaining
                     val closeMs = nowMs + remaining * 1000L
-                    val expiryMs = closeMs + activeStrategy.value.expirySeconds * 1000L
+                    val effectiveExp = if (isAutoMode) detectedTf else activeStrategy.value.expirySeconds.coerceAtLeast(detectedTf)
+                    val expiryMs = closeMs + effectiveExp * 1000L
                     val closeLabel = ScannerStateBus.formatClock(closeMs)
                     val expiryLabel = if (vision.expiryVisibleLabel.contains(":")) vision.expiryVisibleLabel else ScannerStateBus.formatClock(expiryMs)
+                    val strategyTag = if (isAutoMode && vision.selectedAutoStrategy.isNotBlank()) {
+                        "Auto: ${vision.selectedAutoStrategy}"
+                    } else {
+                        activeStrategy.value.name
+                    }
+
+                    // Enforce ONE SIGNAL AT A TIME: if a trade is already active, keep updating chart info but DO NOT issue a new signal!
+                    val currentlyLocked = activeTradeLock != null
+                    val effectiveDirection = if (currentlyLocked) activeTradeLock!!.direction else vision.suggestedDirection
+                    val patternName = vision.detectedPatterns.firstOrNull() ?: vision.currentCandleSummary.ifBlank { "Live Candle" }
 
                     val signalRecord = SignalRecord(
                         userId = userId,
@@ -450,40 +567,77 @@ class TerminalViewModel(
                         asset = detectedAsset,
                         marketType = detectedMarket.name,
                         timeframeSeconds = detectedTf,
-                        expirySeconds = activeStrategy.value.expirySeconds,
-                        direction = vision.suggestedDirection.name,
+                        expirySeconds = effectiveExp,
+                        direction = effectiveDirection.name,
                         strategyId = activeStrategy.value.id,
-                        strategyName = "${activeStrategy.value.name} (AI)",
+                        strategyName = strategyTag.take(80),
                         confidenceScore = 0.0,
                         confidenceSource = vision.confidenceNote.take(120),
                         entryWindowLabel = "Stop $closeLabel",
-                        reasons = vision.reasons.take(6),
-                        candlePattern = vision.detectedPatterns.firstOrNull() ?: "Visual",
-                        status = if (vision.suggestedDirection == SignalDirection.WAIT) SignalStatus.SKIPPED.name else SignalStatus.ACTIVE.name,
+                        reasons = (vision.reasons + listOfNotNull(
+                            vision.previousCandleSummary.takeIf { it.isNotBlank() }?.let { "Prev: $it" },
+                            vision.nextCandleBias.takeIf { it.isNotBlank() }?.let { "Next: $it" },
+                        )).take(8),
+                        candlePattern = patternName.take(80),
+                        status = if (effectiveDirection == SignalDirection.WAIT) SignalStatus.SKIPPED.name else SignalStatus.ACTIVE.name,
                         dataSourceType = DataSourceType.AI_SCREEN_VISION.name,
-                        notes = "Auto-read ${ScannerStateBus.formatClock(nowMs)}",
+                        notes = buildString {
+                            append("Auto-read ").append(ScannerStateBus.formatClock(nowMs))
+                            if (vision.previousCandleSummary.isNotBlank()) append(" | Prev: ").append(vision.previousCandleSummary)
+                            if (vision.currentCandleSummary.isNotBlank()) append(" | Cur: ").append(vision.currentCandleSummary)
+                            if (vision.nextCandleBias.isNotBlank()) append(" | Next: ").append(vision.nextCandleBias)
+                        }.take(495),
                     )
-                    _currentSignal.value = signalRecord
+                    if (!currentlyLocked) {
+                        _currentSignal.value = signalRecord
+                    }
                     ScannerStateBus.recordVisionResult(
                         platform = detectedPlatform,
                         platformConfidence = vision.platformConfidence,
                         asset = detectedAsset,
                         marketType = detectedMarket,
                         timeframeSeconds = detectedTf,
-                        signal = vision.suggestedDirection,
+                        signal = effectiveDirection,
                         closeTimeLabel = closeLabel,
                         expiryTimeLabel = expiryLabel,
-                        note = "AI Read OK",
+                        note = if (currentlyLocked) "Locked • Monitoring" else "AI Read OK",
+                        strategyTag = strategyTag,
+                        prevCandleLabel = vision.previousCandleSummary,
+                        nextCandleBiasLabel = vision.nextCandleBias,
+                        addToRecent = !currentlyLocked,
                     )
-                    // Persist captured CALL/PUT signals automatically once per candle window (no spam duplicates)
-                    if (vision.suggestedDirection == SignalDirection.CALL || vision.suggestedDirection == SignalDirection.PUT) {
+
+                    // Only lock & record a NEW trade when no previous trade is running
+                    if (!currentlyLocked && (vision.suggestedDirection == SignalDirection.CALL || vision.suggestedDirection == SignalDirection.PUT)) {
                         val saveKey = "${detectedAsset}|${vision.suggestedDirection.name}|${detectedTf}"
                         val dedupeWindowMs = (detectedTf.coerceAtLeast(30) * 1000L)
+                        var createdDocId: String? = null
                         if (saveKey != lastAutoSavedKey || (nowMs - lastAutoSavedAtMs) >= dedupeWindowMs) {
                             lastAutoSavedKey = saveKey
                             lastAutoSavedAtMs = nowMs
-                            firestoreRepo.recordSignal(signalRecord)
+                            createdDocId = firestoreRepo.recordSignal(signalRecord).getOrNull()
                         }
+                        // Lock until this signal's candle completes so we can verify WIN/LOSS before issuing another!
+                        activeTradeLock = ActiveTradeLock(
+                            firestoreSignalId = createdDocId,
+                            direction = vision.suggestedDirection,
+                            asset = detectedAsset,
+                            platform = detectedPlatform,
+                            timeframeSeconds = detectedTf,
+                            expirySeconds = effectiveExp,
+                            entryTimestampMs = nowMs,
+                            expiryTimestampMs = nowMs + ((remaining + 2).coerceAtLeast(10) * 1000L),
+                            strategyUsed = strategyTag,
+                            entryPattern = patternName,
+                            prevCandleSummary = vision.previousCandleSummary,
+                        )
+                        ScannerStateBus.setTradeLockState(
+                            phase = TradePhase.LOCKED,
+                            direction = vision.suggestedDirection,
+                            remainingSeconds = remaining + 2,
+                            strategyUsed = strategyTag,
+                            note = "Locked ${vision.suggestedDirection.name} • wait expiry",
+                        )
                     }
                 }.onFailure { err ->
                     val msg = err.localizedMessage ?: "AI read failed"

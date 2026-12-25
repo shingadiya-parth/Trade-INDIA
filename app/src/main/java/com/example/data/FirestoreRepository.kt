@@ -82,7 +82,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
                     "alertVolume" to 0.85,
                     "selectedPlatform" to "Pocket Option",
                     "selectedTimeframeSeconds" to 60,
-                    "activeStrategyId" to "ema_9_21",
+                    "activeStrategyId" to BuiltInStrategies.AUTO_AI_ID,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )

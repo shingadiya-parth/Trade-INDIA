@@ -6,6 +6,8 @@ import com.example.data.AiChartVisionResult
 import com.example.data.IndicatorSnapshot
 import com.example.data.SignalDirection
 import com.example.data.SignalRecord
+import com.example.data.SignalStatus
+import com.example.data.TradeOutcomeReview
 import com.example.data.VoiceStrategyDraft
 import com.example.data.formatTimeframeLong
 import com.google.firebase.Firebase
@@ -54,9 +56,25 @@ class GeminiAiRepository {
             "visibleIndicators" to Schema.array(Schema.string(), description = "Indicators actually visible in the chart screenshot."),
             "detectedPatterns" to Schema.array(Schema.string(), description = "Visible candlestick patterns."),
             "suggestedDirection" to Schema.enumeration(listOf("CALL", "PUT", "WAIT"), description = "Return WAIT if evidence is mixed or unclear."),
+            "selectedAutoStrategy" to Schema.string(description = "Best matching strategy name chosen automatically for this chart and timeframe (e.g. 'EMA Pullback', 'Rejection Wick', 'Breakout', 'Engulfing Reversal', 'Trend Continuation')."),
+            "previousCandleSummary" to Schema.string(description = "Short description of the previous closed candle (e.g. 'Strong green body', 'Red pin bar with long lower wick')."),
+            "currentCandleSummary" to Schema.string(description = "Short description of the active forming candle (color, body vs wick)."),
+            "nextCandleBias" to Schema.string(description = "Concise expectation for the next candle direction/formation."),
             "confidenceNote" to Schema.string(description = "Honest statement explaining visual confidence and missing data. Never invent win percentages."),
             "reasons" to Schema.array(Schema.string(), description = "Concise visual/technical observations."),
             "limitationsDisclaimer" to Schema.string(description = "Short disclaimer about screenshot-only analysis."),
+        ),
+    )
+
+    private val tradeOutcomeSchema = Schema.obj(
+        properties = mapOf(
+            "outcome" to Schema.enumeration(listOf("WON", "LOST", "EXPIRED"), description = "WON if the candle closed in the predicted direction (Green for CALL, Red for PUT). LOST if opposite color or strong failed move. EXPIRED if doji or unreadable."),
+            "candleColor" to Schema.enumeration(listOf("GREEN", "RED", "DOJI", "UNKNOWN"), description = "Actual color of the settled signal candle."),
+            "candleStrength" to Schema.string(description = "Body/wick strength (e.g. 'Strong red bearish body', 'Weak green with upper wick', 'Tiny doji')."),
+            "failureReason" to Schema.string(description = "If LOST, explain concretely why green/red did not form (e.g. 'Seller rejection at resistance pushed candle red'). If WON, briefly note what confirmed the win. Max 120 chars."),
+            "prevCandleSummary" to Schema.string(description = "Brief note of the candle right before the signal candle."),
+            "nextCandleSummary" to Schema.string(description = "Brief note of the candle right after the signal candle if visible."),
+            "strategyNote" to Schema.string(description = "One short tip on whether the selected strategy fits this market condition."),
         ),
     )
 
@@ -128,8 +146,29 @@ class GeminiAiRepository {
             },
         )
 
+    private fun outcomeModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = tradeOutcomeSchema
+                maxOutputTokens = 2048
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
+            },
+            systemInstruction = content {
+                text(
+                    "You are an honest post-trade candle auditor for binary options charts. " +
+                        "Inspect the actual completed candle color (GREEN/RED/DOJI) and wick/body size on the screenshot. " +
+                        "Never sugarcoat a loss: if the predicted direction failed, clearly state why."
+                )
+            },
+        )
+
     private val primaryVisionModel by lazy { visionModel("gemini-4-hydrogen", ThinkingLevel.LOW) }
     private val fallbackVisionModel by lazy { visionModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL) }
+
+    private val primaryOutcomeModel by lazy { outcomeModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL) }
+    private val fallbackOutcomeModel by lazy { outcomeModel("gemini-4-hydrogen", ThinkingLevel.LOW) }
 
     private val primaryStrategyModel by lazy { strategyModel("gemini-4-hydrogen", ThinkingLevel.LOW) }
     private val fallbackStrategyModel by lazy { strategyModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL) }
@@ -173,23 +212,33 @@ class GeminiAiRepository {
         timeframeSeconds: Int,
         activeStrategyName: String,
         fastMode: Boolean = false,
+        autoStrategyMode: Boolean = false,
+        recentLessons: List<String> = emptyList(),
     ): Result<AiChartVisionResult> {
         return try {
             val scaled = scaleBitmapIfNeeded(bitmap, maxDim = if (fastMode) 768 else 1280)
+            val lessonsText = if (recentLessons.isNotEmpty()) {
+                " Recent logged trade lessons (avoid repeating losing setups): ${recentLessons.take(3).joinToString(" | ")}."
+            } else ""
+            val strategyDirective = if (autoStrategyMode) {
+                "AUTO-PILOT MODE: Inspect the open chart's candles, trend, wicks, and active timeframe, " +
+                    "automatically pick the single best trading strategy for right now (put its short name in selectedAutoStrategy), " +
+                    "read previousCandleSummary, currentCandleSummary, and nextCandleBias, and emit CALL/PUT/WAIT for that timeframe."
+            } else {
+                "Apply strategy=$activeStrategyName (still fill selectedAutoStrategy, previousCandleSummary, currentCandleSummary, nextCandleBias)."
+            }
             val prompt = content {
                 image(scaled)
                 text(
                     if (fastMode) {
                         "Read this live trading chart quickly and accurately. Detect ONLY what is actually visible right now (do NOT guess prior charts): " +
                             "trading platform name, EXACT asset/pair name including OTC if shown, marketType (REGULAR/OTC/UNKNOWN), " +
-                            "candle interval in seconds, countdown seconds left if shown, expiry time, and CALL/PUT/WAIT for strategy=$activeStrategyName."
+                            "candle interval in seconds, countdown seconds left if shown, expiry time. $strategyDirective$lessonsText"
                     } else {
                         "Analyze this trading chart screenshot. " +
                             "Hint (verify visually, ignore if different): Platform=$platformHint, " +
-                            "Asset=$assetHint, Timeframe=${formatTimeframeLong(timeframeSeconds)}, " +
-                            "Strategy=$activeStrategyName. " +
-                            "Identify visible platform chrome, asset pair, OTC label if shown, timeframe, visible indicators, " +
-                            "candlestick patterns, and CALL/PUT/WAIT recommendation."
+                            "Asset=$assetHint, Timeframe=${formatTimeframeLong(timeframeSeconds)}. " +
+                            "$strategyDirective$lessonsText"
                     }
                 )
             }
@@ -236,12 +285,73 @@ class GeminiAiRepository {
                         "limitationsDisclaimer",
                         "Screenshots alone cannot confirm hidden broker ticks or exact live execution prices."
                     ),
+                    selectedAutoStrategy = obj.optString("selectedAutoStrategy", activeStrategyName).take(60),
+                    previousCandleSummary = obj.optString("previousCandleSummary", "").take(90),
+                    currentCandleSummary = obj.optString("currentCandleSummary", "").take(90),
+                    nextCandleBias = obj.optString("nextCandleBias", "").take(80),
                 )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Chart vision analysis failed", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun verifyTradeOutcome(
+        bitmap: Bitmap,
+        expectedDirection: SignalDirection,
+        asset: String,
+        timeframeSeconds: Int,
+        strategyUsed: String,
+        entryPattern: String,
+        prevCandleSummary: String,
+    ): Result<TradeOutcomeReview> {
+        return try {
+            val scaled = scaleBitmapIfNeeded(bitmap, maxDim = 768)
+            val expectedColor = if (expectedDirection == SignalDirection.CALL) "GREEN" else "RED"
+            val prompt = content {
+                image(scaled)
+                text(
+                    "Audit this settled binary trade on $asset (${formatTimeframeLong(timeframeSeconds)}). " +
+                        "Signal given was ${expectedDirection.name} (expecting $expectedColor candle) using strategy='$strategyUsed', " +
+                        "entryPattern='$entryPattern', previousCandle='$prevCandleSummary'. " +
+                        "Look at the latest closed candle right before the active forming candle: " +
+                        "was it GREEN, RED, or DOJI? Did the trade WIN or lose (LOST)? " +
+                        "If it LOST, explain concretely why $expectedColor did not hold (wick rejection, trend reversal, resistance/support, chop, wrong strategy). " +
+                        "Also summarize the previous candle, next forming candle, and one concise strategy note."
+                )
+            }
+            val rawJson = runWithFastFallback(primaryOutcomeModel, fallbackOutcomeModel) { model ->
+                val sb = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    sb.append(chunk.text.orEmpty())
+                }
+                sb.toString()
+            }
+            val obj = JSONObject(rawJson)
+            val outRaw = obj.optString("outcome", "EXPIRED").uppercase()
+            val status = when (outRaw) {
+                "WON" -> SignalStatus.WON
+                "LOST" -> SignalStatus.LOST
+                else -> SignalStatus.EXPIRED
+            }
+            Result.success(
+                TradeOutcomeReview(
+                    outcome = status,
+                    candleColor = obj.optString("candleColor", "UNKNOWN").uppercase(),
+                    candleStrength = obj.optString("candleStrength", "").take(90),
+                    failureReason = obj.optString("failureReason", "").take(140),
+                    prevCandleSummary = obj.optString("prevCandleSummary", prevCandleSummary).take(90),
+                    nextCandleSummary = obj.optString("nextCandleSummary", "").take(90),
+                    strategyNote = obj.optString("strategyNote", "").take(110),
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Trade outcome verification failed", e)
             Result.failure(e)
         }
     }

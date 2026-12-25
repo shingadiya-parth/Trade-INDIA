@@ -174,6 +174,29 @@ fun SignalHistoryScreen(
                                     else -> ElectricCyan
                                 },
                             )
+                            if (sig.notes.isNotBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Surface(
+                                    color = ObsidianBg.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        when (status) {
+                                            SignalStatus.WON -> SignalCall.copy(alpha = 0.45f)
+                                            SignalStatus.LOST -> SignalPut.copy(alpha = 0.45f)
+                                            else -> GlassBorder.copy(alpha = 0.5f)
+                                        },
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = sig.notes,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextPrimary,
+                                        modifier = Modifier.padding(10.dp),
+                                    )
+                                }
+                            }
                             if (status !in listOf(SignalStatus.WON, SignalStatus.LOST)) {
                                 Spacer(Modifier.height(8.dp))
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

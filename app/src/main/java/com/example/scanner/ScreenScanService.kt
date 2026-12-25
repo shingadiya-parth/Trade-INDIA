@@ -231,7 +231,9 @@ class ScreenScanService : Service() {
         virtualDisplay = null
         imageReader = null
         mediaProjection = null
+        ScannerStateBus.emitCommand(ScannerCommand.StopRequested)
         ScannerStateBus.resetToIdle()
+        FloatingScannerService.stop(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -320,13 +322,14 @@ class ScreenScanService : Service() {
         }
 
         fun sendAction(context: Context, action: String) {
+            if (action == ACTION_STOP) {
+                ScannerStateBus.emitCommand(ScannerCommand.StopRequested)
+                FloatingScannerService.stop(context)
+            }
             if (!isRunning) {
                 when (action) {
                     ACTION_PAUSE -> ScannerStateBus.updateStatus(CaptureStatus.PAUSED)
-                    ACTION_STOP -> {
-                        ScannerStateBus.clearFrame()
-                        ScannerStateBus.updateStatus(CaptureStatus.IDLE)
-                    }
+                    ACTION_STOP -> ScannerStateBus.resetToIdle()
                     ACTION_RESUME -> ScannerStateBus.updateStatus(CaptureStatus.IDLE, "Start capture first")
                 }
                 return
@@ -335,7 +338,7 @@ class ScreenScanService : Service() {
                 context.startService(Intent(context, ScreenScanService::class.java).apply { this.action = action })
             } catch (_: Exception) {
                 if (action == ACTION_PAUSE) ScannerStateBus.updateStatus(CaptureStatus.PAUSED)
-                if (action == ACTION_STOP) ScannerStateBus.updateStatus(CaptureStatus.IDLE)
+                if (action == ACTION_STOP) ScannerStateBus.resetToIdle()
             }
         }
     }

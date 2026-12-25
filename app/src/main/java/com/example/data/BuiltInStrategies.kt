@@ -61,7 +61,28 @@ object SupportedPlatformsCatalog {
 }
 
 object BuiltInStrategies {
+    const val AUTO_AI_ID = "auto_ai_master"
+
     fun defaults(userId: String = ""): List<TradingStrategy> = listOf(
+        TradingStrategy(
+            id = AUTO_AI_ID,
+            userId = userId,
+            name = "AI Auto-Pilot",
+            description = "One-toggle self-adapting mode: reads live candles, auto-picks the best strategy for the open chart's timeframe, locks one trade at a time, verifies WIN/LOSS, and learns from every miss.",
+            category = StrategyCategory.CONFLUENCE.name,
+            indicators = listOf("Auto Strategy Selector", "Candle Anatomy", "Prev/Next Context", "Loss Memory"),
+            callConditions = listOf("Auto-detected bullish confluence for active TF", "Previous trade must finish before new CALL"),
+            putConditions = listOf("Auto-detected bearish confluence for active TF", "Previous trade must finish before new PUT"),
+            confirmationRules = listOf("Evaluates WIN/LOSS after candle expiry", "Stores root-cause diagnostics in history"),
+            invalidConditions = listOf("Locked active trade in progress", "Choppy unreadable candles"),
+            timeframeSeconds = 60,
+            expirySeconds = 60,
+            entryTimingLabel = "Auto-synced to active chart candle",
+            entryWindowSecondsBeforeClose = 5,
+            riskFilter = "One signal at a time • avoids repeating logged loss setups",
+            enabled = true,
+            builtIn = true,
+        ),
         TradingStrategy(
             id = "ema_9_21",
             userId = userId,

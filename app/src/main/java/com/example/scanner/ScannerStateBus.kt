@@ -6,6 +6,7 @@ import com.example.data.CapturedSignalMini
 import com.example.data.MarketType
 import com.example.data.ScannerRuntimeSnapshot
 import com.example.data.SignalDirection
+import com.example.data.TradePhase
 import com.example.data.formatTimeframe
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,6 +73,7 @@ object ScannerStateBus {
         _snapshot.update { curr ->
             curr.copy(
                 captureStatus = CaptureStatus.IDLE,
+                tradePhase = TradePhase.IDLE,
                 chartSwitching = false,
                 detectedPlatform = "—",
                 platformConfidence = "",
@@ -80,6 +82,11 @@ object ScannerStateBus {
                 marketType = MarketType.UNKNOWN,
                 timeframeSeconds = 0,
                 expirySeconds = 0,
+                lockedRemainingSeconds = 0,
+                activeTradeDirection = SignalDirection.WAIT,
+                activeTradeStrategy = "",
+                prevCandleLabel = "",
+                nextCandleBiasLabel = "",
                 candleCloseTimeLabel = "--:--:--",
                 candleExpiryTimeLabel = "--:--:--",
                 currentSignal = SignalDirection.WAIT,
@@ -111,8 +118,50 @@ object ScannerStateBus {
         _snapshot.update { curr ->
             if (curr.recentSignals.isNotEmpty()) curr
             else curr.copy(
-                recentSignals = items.take(5),
+                recentSignals = items.take(2),
                 signalsCapturedCount = maxOf(curr.signalsCapturedCount, totalCaptured),
+            )
+        }
+    }
+
+    fun setTradeLockState(
+        phase: TradePhase,
+        direction: SignalDirection = SignalDirection.WAIT,
+        remainingSeconds: Int = 0,
+        strategyUsed: String? = null,
+        note: String? = null,
+    ) {
+        _snapshot.update { curr ->
+            curr.copy(
+                tradePhase = phase,
+                activeTradeDirection = if (phase == TradePhase.LOCKED || phase == TradePhase.VERIFYING) direction else SignalDirection.WAIT,
+                lockedRemainingSeconds = remainingSeconds.coerceAtLeast(0),
+                activeTradeStrategy = strategyUsed ?: curr.activeTradeStrategy,
+                scanStatusNote = note ?: curr.scanStatusNote,
+            )
+        }
+    }
+
+    fun recordOutcomeFeedback(
+        outcomeStatus: String,
+        reason: String,
+        nextCandleNote: String = "",
+    ) {
+        _snapshot.update { curr ->
+            val updatedRecent = curr.recentSignals.mapIndexed { idx, mini ->
+                if (idx == 0 && mini.outcomeStatus.isBlank()) {
+                    mini.copy(outcomeStatus = outcomeStatus, outcomeReason = reason.take(70))
+                } else mini
+            }
+            curr.copy(
+                tradePhase = if (captureActive) TradePhase.SCANNING else TradePhase.IDLE,
+                lockedRemainingSeconds = 0,
+                activeTradeDirection = SignalDirection.WAIT,
+                lastOutcomeLabel = outcomeStatus,
+                lastOutcomeReason = reason.take(120),
+                nextCandleBiasLabel = nextCandleNote.ifBlank { curr.nextCandleBiasLabel },
+                recentSignals = updatedRecent,
+                scanStatusNote = "$outcomeStatus • ${reason.take(28)}",
             )
         }
     }
@@ -163,21 +212,28 @@ object ScannerStateBus {
         closeTimeLabel: String,
         expiryTimeLabel: String,
         note: String,
+        strategyTag: String = "",
+        prevCandleLabel: String = "",
+        nextCandleBiasLabel: String = "",
+        addToRecent: Boolean = true,
     ) {
         val nowMs = System.currentTimeMillis()
         _snapshot.update { curr ->
             val tf = if (timeframeSeconds > 0) timeframeSeconds else curr.timeframeSeconds.coerceAtLeast(60)
             val cleanAsset = if (asset.isNotBlank() && !asset.equals("Unknown", true)) asset else curr.currentAsset
             val cleanPlatform = if (platform.isNotBlank() && !platform.equals("Unknown", true)) platform else curr.detectedPlatform
-            val entry = CapturedSignalMini(
-                asset = if (cleanAsset == "—") "Chart" else cleanAsset,
-                direction = signal,
-                timeframeLabel = formatTimeframe(tf),
-                timeLabel = formatClock(nowMs),
-                platform = cleanPlatform,
-            )
-            val nextRecent = (listOf(entry) + curr.recentSignals).take(5)
-            val incSignal = if (signal == SignalDirection.CALL || signal == SignalDirection.PUT) 1 else 0
+            val nextRecent = if (addToRecent && (signal == SignalDirection.CALL || signal == SignalDirection.PUT)) {
+                val entry = CapturedSignalMini(
+                    asset = if (cleanAsset == "—") "Chart" else cleanAsset,
+                    direction = signal,
+                    timeframeLabel = formatTimeframe(tf),
+                    timeLabel = formatClock(nowMs),
+                    platform = cleanPlatform,
+                    strategyTag = strategyTag.take(28),
+                )
+                (listOf(entry) + curr.recentSignals).take(2)
+            } else curr.recentSignals
+            val incSignal = if (addToRecent && (signal == SignalDirection.CALL || signal == SignalDirection.PUT)) 1 else 0
             curr.copy(
                 chartSwitching = false,
                 detectedPlatform = cleanPlatform,
@@ -187,6 +243,9 @@ object ScannerStateBus {
                 marketType = marketType,
                 timeframeSeconds = tf,
                 currentSignal = signal,
+                activeTradeStrategy = strategyTag.ifBlank { curr.activeTradeStrategy },
+                prevCandleLabel = prevCandleLabel.ifBlank { curr.prevCandleLabel },
+                nextCandleBiasLabel = nextCandleBiasLabel.ifBlank { curr.nextCandleBiasLabel },
                 candleCloseTimeLabel = closeTimeLabel,
                 candleExpiryTimeLabel = expiryTimeLabel,
                 lastScanTimestampMs = nowMs,

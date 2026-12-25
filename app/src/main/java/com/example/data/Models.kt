@@ -241,7 +241,42 @@ data class AiChartVisionResult(
     val confidenceNote: String,
     val reasons: List<String>,
     val limitationsDisclaimer: String,
+    val selectedAutoStrategy: String = "",
+    val previousCandleSummary: String = "",
+    val currentCandleSummary: String = "",
+    val nextCandleBias: String = "",
 )
+
+data class TradeOutcomeReview(
+    val outcome: SignalStatus,
+    val candleColor: String,
+    val candleStrength: String,
+    val failureReason: String,
+    val prevCandleSummary: String,
+    val nextCandleSummary: String,
+    val strategyNote: String,
+)
+
+data class ActiveTradeLock(
+    val firestoreSignalId: String?,
+    val direction: SignalDirection,
+    val asset: String,
+    val platform: String,
+    val timeframeSeconds: Int,
+    val expirySeconds: Int,
+    val entryTimestampMs: Long,
+    val expiryTimestampMs: Long,
+    val strategyUsed: String,
+    val entryPattern: String,
+    val prevCandleSummary: String,
+)
+
+enum class TradePhase(val label: String) {
+    IDLE("Idle"),
+    SCANNING("Scanning"),
+    LOCKED("Trade Active"),
+    VERIFYING("Verifying"),
+}
 
 data class CapturedSignalMini(
     val asset: String,
@@ -249,6 +284,9 @@ data class CapturedSignalMini(
     val timeframeLabel: String,
     val timeLabel: String,
     val platform: String,
+    val outcomeStatus: String = "",
+    val outcomeReason: String = "",
+    val strategyTag: String = "",
 )
 
 data class VoiceStrategyDraft(
@@ -275,6 +313,7 @@ enum class CaptureStatus(val label: String) {
 
 data class ScannerRuntimeSnapshot(
     val captureStatus: CaptureStatus = CaptureStatus.IDLE,
+    val tradePhase: TradePhase = TradePhase.IDLE,
     val overlayRunning: Boolean = false,
     val chartSwitching: Boolean = false,
     val detectedPlatform: String = "—",
@@ -284,6 +323,13 @@ data class ScannerRuntimeSnapshot(
     val marketType: MarketType = MarketType.UNKNOWN,
     val timeframeSeconds: Int = 0,
     val expirySeconds: Int = 0,
+    val lockedRemainingSeconds: Int = 0,
+    val activeTradeDirection: SignalDirection = SignalDirection.WAIT,
+    val activeTradeStrategy: String = "",
+    val prevCandleLabel: String = "",
+    val nextCandleBiasLabel: String = "",
+    val lastOutcomeLabel: String = "",
+    val lastOutcomeReason: String = "",
     val candleCloseTimeLabel: String = "--:--:--",
     val candleExpiryTimeLabel: String = "--:--:--",
     val currentSignal: SignalDirection = SignalDirection.WAIT,

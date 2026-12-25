@@ -241,6 +241,26 @@ fun FloatingScannerScreen(
                                     }
                                     SignalBadge(if (isBotOff) SignalDirection.WAIT else scanner.currentSignal, compact = true)
                                 }
+                                Text(
+                                    if (isBotOff) "AI Auto-Pilot ready" else scanner.activeTradeStrategy.ifBlank { "Scanning candles..." },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary,
+                                )
+                                if (!isBotOff && scanner.tradePhase == com.example.data.TradePhase.LOCKED) {
+                                    Surface(
+                                        color = (if (scanner.activeTradeDirection == SignalDirection.CALL) SignalCall else SignalPut).copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            "LOCKED ${scanner.activeTradeDirection.name} • WAIT ${formatCountdown(scanner.lockedRemainingSeconds)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (scanner.activeTradeDirection == SignalDirection.CALL) SignalCall else SignalPut,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
                                 Surface(
                                     color = CyanContainer.copy(alpha = 0.35f),
                                     shape = RoundedCornerShape(8.dp),
@@ -263,11 +283,27 @@ fun FloatingScannerScreen(
                                         )
                                     }
                                 }
-                                Text("CAPTURED (${scanner.signalsCapturedCount})", style = MaterialTheme.typography.labelSmall, color = TextSecondary, fontWeight = FontWeight.Bold)
+                                if (scanner.lastOutcomeLabel.isNotBlank()) {
+                                    val isWin = scanner.lastOutcomeLabel == "WIN"
+                                    val c = if (isWin) SignalCall else if (scanner.lastOutcomeLabel == "LOSS") SignalPut else WarningAmber
+                                    Surface(
+                                        color = c.copy(alpha = 0.15f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            "${scanner.lastOutcomeLabel}  ${scanner.lastOutcomeReason.take(48)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = c,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                                Text("LAST 2 (${scanner.signalsCapturedCount})", style = MaterialTheme.typography.labelSmall, color = TextSecondary, fontWeight = FontWeight.Bold)
                                 if (scanner.recentSignals.isEmpty()) {
                                     Text("Waiting for chart read...", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                                 } else {
-                                    scanner.recentSignals.take(4).forEach { mini ->
+                                    scanner.recentSignals.take(2).forEach { mini ->
                                         val rowColor = when (mini.direction) {
                                             SignalDirection.CALL -> SignalCall
                                             SignalDirection.PUT -> SignalPut
@@ -278,8 +314,13 @@ fun FloatingScannerScreen(
                                             SignalDirection.PUT -> "▼"
                                             SignalDirection.WAIT -> "•"
                                         }
+                                        val tag = when (mini.outcomeStatus) {
+                                            "WON", "WIN" -> " [W]"
+                                            "LOST", "LOSS" -> " [L]"
+                                            else -> ""
+                                        }
                                         Text(
-                                            "$arrow ${mini.direction.name}  ${mini.asset} (${mini.timeframeLabel})  ${mini.timeLabel}",
+                                            "$arrow ${mini.direction.name}  ${mini.asset} (${mini.timeframeLabel})$tag",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = rowColor,
                                         )

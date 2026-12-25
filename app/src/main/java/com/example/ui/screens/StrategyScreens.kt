@@ -189,22 +189,53 @@ fun StrategyLibraryScreen(
 
         items(filtered, key = { it.id }) { strat ->
             val isActive = strat.id == activeStrategyId
+            val isAutoMaster = strat.id == com.example.data.BuiltInStrategies.AUTO_AI_ID
             GlassPanel(
-                borderColor = if (isActive) ElectricCyan else GlassBorder,
+                borderColor = when {
+                    isAutoMaster && isActive -> SignalCall
+                    isAutoMaster -> ElectricCyan.copy(alpha = 0.75f)
+                    isActive -> ElectricCyan
+                    else -> GlassBorder
+                },
                 onClick = { onSelectStrategy(strat.id) },
             ) {
+                if (isAutoMaster) {
+                    Surface(
+                        color = (if (isActive) SignalCall else ElectricCyan).copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = if (isActive) SignalCall else ElectricCyan, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = if (isActive) "RECOMMENDED • AUTO-PILOT ON" else "RECOMMENDED • ONE-TAP AUTO MODE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isActive) SignalCall else ElectricCyan,
+                            )
+                        }
+                    }
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(strat.name, style = MaterialTheme.typography.titleLarge, color = TextPrimary)
                             if (isActive) Icon(Icons.Filled.CheckCircle, contentDescription = "Active", tint = SignalCall, modifier = Modifier.size(18.dp))
                         }
-                        Text("${strat.category} • TF ${formatTimeframe(strat.timeframeSeconds)} • Expiry ${formatTimeframe(strat.expirySeconds)}", style = MaterialTheme.typography.labelSmall, color = ElectricCyan)
+                        Text(
+                            if (isAutoMaster) "AUTO TF • AUTO STRATEGY • WIN/LOSS MEMORY"
+                            else "${strat.category} • TF ${formatTimeframe(strat.timeframeSeconds)} • Expiry ${formatTimeframe(strat.expirySeconds)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isAutoMaster) SignalCall else ElectricCyan,
+                        )
                     }
                     Switch(
                         checked = strat.enabled,
                         onCheckedChange = { onToggleEnabled(strat) },
-                        colors = SwitchDefaults.colors(checkedTrackColor = ElectricCyan, checkedThumbColor = ObsidianBg),
+                        colors = SwitchDefaults.colors(checkedTrackColor = if (isAutoMaster) SignalCall else ElectricCyan, checkedThumbColor = ObsidianBg),
                     )
                 }
                 Spacer(Modifier.height(6.dp))
@@ -232,9 +263,12 @@ fun StrategyLibraryScreen(
                         Button(
                             onClick = { onSelectStrategy(strat.id) },
                             modifier = Modifier.weight(1f).height(48.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = CyanContainer, contentColor = ElectricCyan),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isAutoMaster) SignalCall else CyanContainer,
+                                contentColor = if (isAutoMaster) ObsidianBg else ElectricCyan,
+                            ),
                         ) {
-                            Text("Activate")
+                            Text(if (isAutoMaster) "Enable Auto" else "Activate", fontWeight = FontWeight.Bold)
                         }
                     }
                     if (!strat.builtIn) {

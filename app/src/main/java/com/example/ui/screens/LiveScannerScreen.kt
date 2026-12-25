@@ -63,7 +63,9 @@ import com.example.data.CaptureStatus
 import com.example.data.MarketType
 import com.example.data.ScannerRuntimeSnapshot
 import com.example.data.SupportedPlatformsCatalog
+import com.example.data.TradePhase
 import com.example.data.UiState
+import com.example.data.formatCountdown
 import com.example.data.formatTimeframe
 import com.example.scanner.ScreenScanService
 import com.example.ui.components.GlassPanel
@@ -147,17 +149,25 @@ fun LiveScannerScreen(
                     Text("Live Scanner", style = MaterialTheme.typography.headlineLarge, color = TextPrimary)
                     Text(
                         when {
-                            scanner.captureStatus == CaptureStatus.IDLE -> "Start bot to detect chart"
+                            scanner.captureStatus == CaptureStatus.IDLE -> "Share screen → Open broker → Popup starts"
                             scanner.chartSwitching -> "Switching chart..."
+                            scanner.tradePhase == TradePhase.LOCKED -> "Locked ${scanner.activeTradeDirection.name} • ${formatCountdown(scanner.lockedRemainingSeconds)}"
+                            scanner.tradePhase == TradePhase.VERIFYING -> "Auditing completed candle..."
                             else -> "${scanner.detectedPlatform} • ${scanner.currentAsset}"
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (scanner.chartSwitching) WarningAmber else ElectricCyan,
+                        color = when {
+                            scanner.chartSwitching -> WarningAmber
+                            scanner.tradePhase == TradePhase.LOCKED -> SignalCall
+                            else -> ElectricCyan
+                        },
                     )
                 }
                 StatusDotPill(
                     label = when {
                         scanner.chartSwitching -> "SWITCHING"
+                        scanner.tradePhase == TradePhase.LOCKED -> "LOCKED"
+                        scanner.tradePhase == TradePhase.VERIFYING -> "AUDIT"
                         scanner.captureStatus == CaptureStatus.IDLE -> "BOT OFF"
                         else -> scanner.captureStatus.label.uppercase()
                     },

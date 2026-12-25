@@ -267,11 +267,11 @@ private fun AuthenticatedTerminalHost(
         )
     }
 
-    var lastSpokenScanCount by remember { mutableStateOf(scanner.aiScansCompletedCount) }
-    LaunchedEffect(scanner.aiScansCompletedCount) {
-        val currentCount = scanner.aiScansCompletedCount
-        if (currentCount > lastSpokenScanCount) {
-            lastSpokenScanCount = currentCount
+    var lastSpokenSignalCount by remember { mutableStateOf(scanner.signalsCapturedCount) }
+    LaunchedEffect(scanner.signalsCapturedCount) {
+        val currentCount = scanner.signalsCapturedCount
+        if (currentCount > lastSpokenSignalCount) {
+            lastSpokenSignalCount = currentCount
             val dir = scanner.currentSignal
             val botActive = scanner.captureStatus != com.example.data.CaptureStatus.IDLE &&
                 scanner.captureStatus != com.example.data.CaptureStatus.PERMISSION_REQUIRED
